@@ -175,6 +175,8 @@ synchronization. See [git.md](git.md) for the daily workflow and
 | `C-x t t` | Toggle treemacs |
 | `M-RET` | Toggle fullscreen |
 | `C-y` (visual) | Copy to system clipboard |
+| `C-v` | Paste system clipboard (normal / visual / insert) |
+| `C-q` | Visual block selection |
 
 ### Pi Agent (Pilish)
 

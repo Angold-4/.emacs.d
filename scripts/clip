@@ -1,0 +1,117 @@
+#!/usr/bin/env bash
+# clip — one system clipboard for Emacs, tmux and the shell, on every host.
+#
+#   clip copy    < text     put stdin on the system clipboard
+#   clip paste   > text     print the system clipboard
+#   clip backend            print which backend this host uses
+#
+# "System clipboard" means the clipboard of the machine you are sitting at:
+#
+#   WSL      Windows clipboard, through powershell.exe (UTF-8 safe; clip.exe is
+#            not used because it guesses the encoding and garbles short or
+#            non-ASCII text).
+#   macOS    pbcopy / pbpaste.
+#   Linux    wl-copy / xclip / xsel when a display is available.
+#   remote   (SSH host with none of the above) copy goes to the tmux buffer and,
+#            via OSC 52, to the terminal you are using — iTerm2, Windows
+#            Terminal, kitty, WezTerm... PuTTY ignores OSC 52 (tested on 0.85).
+#            paste returns the tmux buffer: a remote host cannot read your
+#            local clipboard, so use the terminal's own paste there
+#            (PuTTY Ctrl+Shift+V, macOS Cmd+V).
+#
+# Inside tmux, copy also fills the tmux paste buffer (prefix P pastes it).
+# Line endings are LF on the Unix side and CRLF on the Windows clipboard.
+#
+# CLIP_SKIP_TMUX=1 is set by tmux's own copy-pipe: tmux already holds the text
+# (and, on a remote host, already sent it on as OSC 52), so only the local
+# clipboard is updated.
+#
+# Exit status: 0 done, 2 no backend could take/give the text.
+
+set -u
+
+PS_EXE=/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe
+
+is_wsl() {
+  [ -e /proc/sys/fs/binfmt_misc/WSLInterop ] || grep -qi microsoft /proc/sys/kernel/osrelease 2>/dev/null
+}
+
+backend() {
+  # CLIP_BACKEND forces a backend (tests, or to opt a host into OSC 52).
+  if [ -n "${CLIP_BACKEND:-}" ]; then echo "$CLIP_BACKEND"
+  elif is_wsl && [ -x "$PS_EXE" ]; then echo wsl
+  elif [ "$(uname -s)" = Darwin ]; then echo macos
+  elif [ -n "${WAYLAND_DISPLAY:-}" ] && command -v wl-copy >/dev/null; then echo wayland
+  elif [ -n "${DISPLAY:-}" ] && command -v xclip >/dev/null; then echo xclip
+  elif [ -n "${DISPLAY:-}" ] && command -v xsel >/dev/null; then echo xsel
+  else echo remote
+  fi
+}
+
+in_tmux() { [ -n "${TMUX:-}" ] && command -v tmux >/dev/null; }
+
+osc52_to_tty() {
+  # Outside tmux: write OSC 52 straight to the controlling terminal.
+  local b64
+  b64=$(base64 | tr -d '\n') || return 2
+  { printf '\033]52;c;%s\a' "$b64" > /dev/tty; } 2>/dev/null || return 2
+}
+
+do_copy() {
+  local tmp rc=0
+  tmp=$(mktemp) || return 2
+  cat > "$tmp"
+  case "$(backend)" in
+    wsl)
+      # Read UTF-8 from stdin, normalise to CRLF, set the Windows clipboard.
+      "$PS_EXE" -NoProfile -NonInteractive -Command '
+        [Console]::InputEncoding = [Text.UTF8Encoding]::new($false)
+        $t = [Console]::In.ReadToEnd()
+        if ($t.Length -gt 0) { Set-Clipboard -Value ($t -replace "`r?`n", "`r`n") }' \
+        < "$tmp" >/dev/null 2>&1 || rc=2 ;;
+    macos)   LANG=en_US.UTF-8 pbcopy < "$tmp" || rc=2 ;;
+    wayland) wl-copy < "$tmp" || rc=2 ;;
+    xclip)   xclip -selection clipboard < "$tmp" || rc=2 ;;
+    xsel)    xsel --clipboard --input < "$tmp" || rc=2 ;;
+    remote)
+      if [ -n "${CLIP_SKIP_TMUX:-}" ]; then
+        :  # tmux copy-pipe: the copy is already in tmux and sent as OSC 52
+      elif in_tmux; then
+        # -w also hands the text to the outer terminal as OSC 52.
+        tmux load-buffer -w - < "$tmp" || rc=2
+      else
+        osc52_to_tty < "$tmp" || rc=2
+      fi ;;
+  esac
+  # Local hosts: keep the tmux buffer in step too (prefix P pastes it).
+  if [ "$(backend)" != remote ] && [ -z "${CLIP_SKIP_TMUX:-}" ] && in_tmux; then
+    tmux load-buffer - < "$tmp" 2>/dev/null
+  fi
+  rm -f "$tmp"
+  return $rc
+}
+
+do_paste() {
+  case "$(backend)" in
+    wsl)
+      "$PS_EXE" -NoProfile -NonInteractive -Command '
+        [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+        $c = Get-Clipboard -Raw
+        if ($c) { [Console]::Out.Write($c) }' 2>/dev/null | sed 's/\r$//' ;;
+    macos)   LANG=en_US.UTF-8 pbpaste ;;
+    wayland) wl-paste --no-newline ;;
+    xclip)   xclip -selection clipboard -o ;;
+    xsel)    xsel --clipboard --output ;;
+    remote)
+      if in_tmux; then tmux save-buffer - 2>/dev/null || return 2
+      else return 2
+      fi ;;
+  esac
+}
+
+case "${1:-}" in
+  copy)    do_copy ;;
+  paste)   do_paste ;;
+  backend) backend ;;
+  *) echo "usage: clip copy|paste|backend" >&2; exit 64 ;;
+esac

@@ -339,11 +339,40 @@ documentation on task management, time tracking, and calendar sync.
 
 ## Clipboard
 
+Two clipboards, kept apart on purpose:
+
+- **Emacs kill ring**: `y`, `d`, `p` as usual. Instant, keeps Vim's line shape, never leaves Emacs.
+- **System clipboard**: the clipboard of the machine you sit at. Two keys, the same in every buffer, in tmux and on every host:
+
 | Key | Action |
 |-----|--------|
-| `C-y` | Copy to system clipboard (visual mode) |
+| `C-y` (visual) | Copy the selection (char, line or block) to the system clipboard and the kill ring |
+| `C-v` (normal) | Paste the system clipboard after point; text ending in a newline pastes as whole lines |
+| `C-v` (visual) | Replace the selection with the system clipboard |
+| `C-v` (insert) | Insert the system clipboard at point |
+| `C-q` | Visual block selection (moved off `C-v`) |
+| `C-y` (tmux copy mode) | Copy the selection to the system clipboard |
+| `C-v` (tmux, shell pane) | Paste the system clipboard (bracketed, nothing runs) |
+| `C-a P` (tmux) | Paste the tmux buffer |
 
-WSL, macOS, and Linux X11 clipboard integration is automatic.
+Everything goes through one helper, `scripts/clip` (`clip copy` / `clip paste`, also usable from the shell):
+
+| Host | Backend |
+|------|---------|
+| WSL | Windows clipboard via PowerShell (UTF-8 safe, CRLF on the Windows side) |
+| macOS | `pbcopy` / `pbpaste` |
+| Linux desktop | `wl-copy` / `xclip` / `xsel` |
+| Remote SSH host | Copy: tmux buffer + OSC 52 to your terminal. Paste: tmux buffer |
+
+A remote host cannot read the clipboard of the machine you are sitting at, so
+to paste local text there use the terminal's paste (PuTTY `Ctrl+Shift+V`,
+macOS `Cmd+V`); it arrives as a bracketed paste in Emacs and the shell alike.
+OSC 52 works in iTerm2 (enable *Applications in terminal may access
+clipboard*), Windows Terminal, kitty and WezTerm. PuTTY ignores it (checked on
+0.85), so copying on a remote host reached through PuTTY stays in that host's
+tmux buffer.
+
+Tests: `emacs -Q --batch -l test/clipboard-test.el -f ert-run-tests-batch-and-exit`.
 
 ## Misc
 

@@ -59,7 +59,9 @@
 ;; │ Misc                                                             │
 ;; ├─────────────────────────────────────────────────────────────────┤
 ;; │ jk          : Escape to normal mode (insert mode)                │
-;; │ C-y         : Copy to tmux buffer (visual); C-a P to paste     │
+;; │ C-y         : Copy selection to system clipboard (visual)        │
+;; │ C-v         : Paste system clipboard (normal/visual/insert)      │
+;; │ C-q         : Visual block selection (moved off C-v)             │
 ;; │ M-RET       : Toggle fullscreen                                  │
 ;; │ s-`         : Select treemacs window                             │
 ;; │ C-x t t     : Toggle treemacs                                    │
@@ -85,10 +87,8 @@
   :straight t
   :demand t
   :init
-  ;; Enable system clipboard integration
-  (setq select-enable-clipboard t
-        select-enable-primary t           ; Also use PRIMARY selection (Linux)
-        save-interprogram-paste-before-kill t)  ; Save clipboard to kill ring
+  ;; Kill ring vs system clipboard: see "System clipboard" below and
+  ;; init-core.el.  The select-enable-* settings live in init-core.el.
   ;; Use C-u for scroll (like vim)
   (setq evil-want-C-u-scroll nil)  ; Keep C-u for universal-argument
   ;; Make * / # search the whole SYMBOL under point (includes _), so
@@ -103,52 +103,82 @@
         evil-normal-state-cursor 'box
         evil-visual-state-cursor 'hollow)
   
-  ;; Make evil use system clipboard for yank/paste
-  (setq evil-kill-on-visual-paste nil))  ; Don't replace clipboard when pasting over selection
-
-;; Clipboard helpers live in init-core.el (`+clipboard/get', `+clipboard/set',
-;; `+clipboard/paste', `+copy-to-system-clipboard').  In terminal Emacs, `p'
-;; and `C-v` paste from the host clipboard; visual `C-y` copies to it.
+  ;; `p' over a selection keeps the kill ring as it was.
+  (setq evil-kill-on-visual-paste nil))
 
 ;; =============================================================================
-;; Terminal clipboard paste (evil)
+;; System clipboard: C-y copies, C-v pastes
 ;; =============================================================================
+;;
+;; y / p / d stay in the Emacs kill ring (instant, line shape kept).  The
+;; system clipboard — Windows from WSL, macOS, or a remote host's tmux buffer
+;; and terminal — has its own two keys, the same in every buffer and on every
+;; host.  Backends live in init-core.el (`+clipboard/get', `+clipboard/set').
+;;
+;;   visual C-y    copy the selection (char, line or block) to the kill ring
+;;                 AND the system clipboard
+;;   normal C-v    paste the system clipboard after point; text that ends in
+;;                 a newline is pasted as whole lines, like Vim's "+p
+;;   visual C-v    replace the selection with the system clipboard
+;;   insert C-v    insert the system clipboard at point
+;;   C-q           visual block selection (moved off C-v, as in Vim on Windows)
 
-(defun +evil/terminal-clipboard-paste-p ()
-  "Non-nil in terminal Emacs where OSC 52 clipboard is unreliable."
-  (not (display-graphic-p)))
+(defun +clipboard--for-evil (text)
+  "Return TEXT carrying Evil's line yank handler when it is whole lines."
+  (if (string-suffix-p "\n" text)
+      (propertize text 'yank-handler (list #'evil-yank-line-handler nil t))
+    text))
 
-(defun +evil/sync-yank-to-clipboard (&rest _)
-  "After evil yank, mirror text to the host clipboard (terminal only)."
-  (when (and (+evil/terminal-clipboard-paste-p) (car kill-ring))
-    (+clipboard/set (car kill-ring))))
-
-(defun +evil/paste (count)
-  "Paste in evil: prefer host clipboard when it differs from the kill ring.
-In terminal Emacs this makes external copy → `p' work; internal `y' then `p'
-still uses the kill ring once yank has synced via `+evil/sync-yank-to-clipboard'."
-  (interactive "P")
-  (let ((count (or count 1)))
-    (if (+evil/terminal-clipboard-paste-p)
-        (let ((clip (+clipboard/get))
-              (kill (and kill-ring (current-kill 0))))
-          (if (and clip (not (string-empty-p clip))
-                   (or (null kill) (not (string= clip kill))))
-              (progn (kill-new clip) (evil-paste count 'no-autoselect))
-            (evil-paste count)))
-      (evil-paste count))))
+(defmacro +clipboard--with-text (text &rest body)
+  "Run BODY with TEXT as the only kill, leaving the real kill ring untouched."
+  (declare (indent 1))
+  `(let* ((kill-ring (list (+clipboard--for-evil ,text)))
+          (kill-ring-yank-pointer kill-ring))
+     ,@body))
 
 (with-eval-after-load 'evil
-  ;; Only hook explicit yank commands — not evil-copy (visual C-y already
-  ;; calls `+copy-to-system-clipboard') or delete paths that reuse yank internals.
-  (dolist (fn '(evil-yank evil-yank-window evil-yank-line))
-    (advice-add fn :after #'+evil/sync-yank-to-clipboard))
-  (when (+evil/terminal-clipboard-paste-p)
-    (define-key evil-normal-state-map (kbd "p") #'+evil/paste)
-    (define-key evil-normal-state-map (kbd "P") #'+evil/paste)
-    (define-key evil-visual-state-map (kbd "p") #'+evil/paste)
-    (define-key evil-visual-state-map (kbd "P") #'+evil/paste)
-    (define-key evil-insert-state-map (kbd "C-v") #'+clipboard/paste)))
+  (evil-define-operator +copy-to-system-clipboard (beg end type)
+    "Copy BEG..END to the kill ring and the system clipboard.
+Uses Evil's own range, so the last character or line of a selection is
+always included, whichever direction it was made in.  Folded (invisible)
+text, e.g. collapsed Magit sections, is left out."
+    :move-point nil
+    :repeat nil
+    (evil-yank beg end type)
+    (let ((text (current-kill 0 t)))
+      (unless (eq type 'block)
+        (let ((visible (+clipboard--visible-text beg end)))
+          (when (and (eq type 'line) (not (string-suffix-p "\n" visible)))
+            (setq visible (concat visible "\n")))
+          (unless (string= visible (substring-no-properties text))
+            (setq text (if (eq type 'line) (+clipboard--for-evil visible) visible))
+            (kill-new text t))))
+      (+clipboard/set (substring-no-properties text))
+      (message "Copied %s to system clipboard"
+               (if (eq type 'line)
+                   (let ((n (cl-count ?\n text)))
+                     (format "%d line%s" n (if (= n 1) "" "s")))
+                 (format "%d chars" (length text)))))))
+
+(defun +clipboard/evil-paste (count)
+  "Paste the system clipboard after point, COUNT times.
+In visual state, replace the selection with it."
+  (interactive "p")
+  (let ((clip (+clipboard/get)))
+    (if (not clip)
+        (message "System clipboard is empty or unreachable from this host")
+      (+clipboard--with-text clip
+        (if (evil-visual-state-p)
+            (evil-visual-paste count)
+          (evil-paste-after count))))))
+
+(with-eval-after-load 'evil
+  (define-key evil-visual-state-map (kbd "C-y") #'+copy-to-system-clipboard)
+  (define-key evil-normal-state-map (kbd "C-v") #'+clipboard/evil-paste)
+  (define-key evil-visual-state-map (kbd "C-v") #'+clipboard/evil-paste)
+  (define-key evil-insert-state-map (kbd "C-v") #'+clipboard/paste)
+  (define-key evil-normal-state-map (kbd "C-q") #'evil-visual-block)
+  (define-key evil-visual-state-map (kbd "C-q") #'evil-visual-block))
 
 ;; =============================================================================
 ;; Evil Collection (consistent bindings across modes)
@@ -240,9 +270,7 @@ still uses the kill ring once yank has synced via `+evil/sync-yank-to-clipboard'
 ;; Visual State Keybindings
 ;; =============================================================================
 
-(with-eval-after-load 'evil
-  ;; Copy to system clipboard
-  (define-key evil-visual-state-map (kbd "C-y") '+copy-to-system-clipboard))
+;; C-y / C-v / C-q in visual state are bound in the "System clipboard" section.
 
 ;; =============================================================================
 ;; Mode-Specific Evil Keybindings
