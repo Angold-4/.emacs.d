@@ -28,8 +28,9 @@
 (require 'cl-lib)
 
 (defcustom +orgbrain-agent-directory
-  "/ssh:awang@vienna.tail9e210f.ts.net:/home/awang/orgbrain-notes/scripts/notes/agent/"
-  "Where the OrgBrain Pi session runs: the agent directory on Vienna."
+  "/ssh:awang@vienna.tail9e210f.ts.net:/home/awang/.orgbrain-agent/"
+  "Where the OrgBrain Pi session runs: on Vienna, ~/.orgbrain-agent links to the
+agent directory of the deployed orgbrain checkout (scripts/notes/agent/install.sh)."
   :type 'directory :group 'tools)
 
 (defconst +orgbrain-pi-args
