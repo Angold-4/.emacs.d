@@ -8,15 +8,16 @@
 ;; session, the same chat and input as `:pi', whose Pi runs on Vienna (over
 ;; TRAMP and Tailscale SSH) in the directory scripts/notes/agent of the orgbrain
 ;; repository.  That directory's .pi/ makes it Qwen on Vienna with the OrgBrain
-;; tools only (topics, search, add_note, undo, create_topic, publish), and a
-;; system prompt (.pi/SYSTEM.md).  Each request is its own fresh session, bounded
+;; tools only (topics, search, add_note, undo, create_topic), and a system
+;; prompt (.pi/SYSTEM.md).  Each request is its own fresh session, bounded
 ;; by `+orgbrain-request-seconds':
 ;;
 ;;   note for books/thinking-in-systems: a stock is the memory of changing flows
 ;;   what did I note about delays?
 ;;   create topic books: Antifragile
 ;;   undo books/thinking-in-systems 48f279e2ea3a50fc
-;;   publish books
+;;
+;; Views and Overleaf come from the page at orgbrain.weids.dev, not from here.
 ;;
 ;; Nothing here decides anything.  On Vienna, a gate (.pi/extensions/gate.ts)
 ;; blocks any tool call whose arguments are not in your message word for word,
