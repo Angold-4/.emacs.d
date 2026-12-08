@@ -71,23 +71,43 @@ reloads Pi, so this holds for both."
                          ((with-current-buffer chat (funcall test)) (cancel-timer timer) (funcall action))
                          ((> (float-time) deadline) (cancel-timer timer))))))))
 
+(defvar +orgbrain--deadline nil
+  "The timer bounding the one OrgBrain request in flight, or nil.
+A new request or an interrupt cancels it, so it never stops a later request.")
+
+(defun +orgbrain--cancel-deadline ()
+  (when (timerp +orgbrain--deadline) (cancel-timer +orgbrain--deadline))
+  (setq +orgbrain--deadline nil))
+
 (defun +orgbrain--send-fresh (send &rest args)
   "In the OrgBrain session: start a fresh session, then SEND, then bound the request.
 Elsewhere, or while a request runs (a second RET interrupts it), just SEND."
   (let ((chat (and (+orgbrain--session-p) (pilish--get-chat-buffer)))
         (input (current-buffer)))
-    (if (or (null chat) (pilish--session-busy-p chat))
-        (apply send args)
+    (cond
+     ((null chat) (apply send args))
+     ((pilish--session-busy-p chat)
+      (+orgbrain--cancel-deadline)      ; the interrupt ends the request it bounded
+      (apply send args))
+     (t
+      (+orgbrain--cancel-deadline)
       (pilish-new-session)
       (+orgbrain--after
        chat 10 (lambda () (not (pilish--session-transition-active-p)))
        (lambda ()
          (with-current-buffer input (apply send args))
-         (run-with-timer +orgbrain-request-seconds nil
-                         (lambda ()
-                           (when (and (buffer-live-p chat) (pilish--session-busy-p chat))
-                             (with-current-buffer chat (pilish-abort))
-                             (message "OrgBrain: no answer within %d s; stopped" +orgbrain-request-seconds)))))))))
+         (let (timer)
+           (setq timer
+                 (run-with-timer
+                  +orgbrain-request-seconds nil
+                  (lambda ()
+                    ;; only this request's own timer acts: a later one has replaced it
+                    (when (eq timer +orgbrain--deadline)
+                      (setq +orgbrain--deadline nil)
+                      (when (and (buffer-live-p chat) (pilish--session-busy-p chat))
+                        (with-current-buffer chat (pilish-abort))
+                        (message "OrgBrain: no answer within %d s; stopped" +orgbrain-request-seconds))))))
+           (setq +orgbrain--deadline timer))))))))
 
 (with-eval-after-load 'init-pilish
   (advice-add '+pilish/send-or-interrupt :around #'+orgbrain--send-fresh))
