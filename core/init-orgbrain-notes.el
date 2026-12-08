@@ -111,21 +111,25 @@ types meanwhile stays in INPUT as a draft and is never added to it."
        (setq +orgbrain--deadline timer)))
    (lambda () (+orgbrain--give-back input text))))
 
-(defun +orgbrain--run-queued (chat input)
-  "Run the held request, if any, as a fresh request of its own."
-  (when +orgbrain--queued
-    (let ((text (car +orgbrain--queued)))
-      (setq +orgbrain--queued nil)
-      (+orgbrain--fresh chat input text))))
+(defun +orgbrain--run-queued (chat input entry)
+  "Run ENTRY, the held request, as a fresh request of its own, if it is still the one held."
+  (when (eq +orgbrain--queued entry)
+    (setq +orgbrain--queued nil)
+    (+orgbrain--fresh chat input (car entry))))
 
 (defun +orgbrain--give-back (input text)
-  "Put TEXT, a request that could not be sent, back at the top of INPUT rather than lose it."
-  (setq +orgbrain--queued nil)
-  (when (buffer-live-p input)
-    (with-current-buffer input
-      (goto-char (point-min))
-      (insert text (if (string-empty-p (string-trim (buffer-string))) "" "\n\n"))))
-  (message "OrgBrain: the request could not be sent; its text is back in the input"))
+  "Keep TEXT, a request that could not be sent, without touching any other request.
+It goes back to INPUT when INPUT is empty; else to the buffer *OrgBrain unsent*,
+so it is never joined to a newer draft (sending that would send both)."
+  (let ((back (and (buffer-live-p input)
+                   (string-empty-p (string-trim (with-current-buffer input (buffer-string)))))))
+    (if back
+        (with-current-buffer input (insert text))
+      (with-current-buffer (get-buffer-create "*OrgBrain unsent*")
+        (goto-char (point-max))
+        (insert (if (bobp) "" "\n\n") text)))
+    (message "OrgBrain: a request could not be sent; its text is %s"
+             (if back "back in the input" "in *OrgBrain unsent*"))))
 
 (defun +orgbrain--send-fresh (send &rest args)
   "In the OrgBrain session every request is a fresh session with its own deadline.
@@ -151,13 +155,17 @@ everything outside the OrgBrain session, go through SEND as usual."
      (+orgbrain--queued
       (message "OrgBrain: one request is already waiting; send this one after it"))
      (t
-      (setq +orgbrain--queued (cons text (float-time)))
-      (erase-buffer)
-      (message "OrgBrain: queued; it runs as a fresh request when this one ends (RET again to stop this one)")
-      (+orgbrain--after
-       chat (+ +orgbrain-request-seconds 30) (lambda () (not (pilish--session-busy-p chat)))
-       (lambda () (+orgbrain--run-queued chat input))
-       (lambda () (+orgbrain--give-back input text)))))))
+      (let ((entry (cons text (float-time))))   ; this request's own: only its callbacks act on it
+        (setq +orgbrain--queued entry)
+        (erase-buffer)
+        (message "OrgBrain: queued; it runs as a fresh request when this one ends (RET again to stop this one)")
+        (+orgbrain--after
+         chat (+ +orgbrain-request-seconds 30) (lambda () (not (pilish--session-busy-p chat)))
+         (lambda () (+orgbrain--run-queued chat input entry))
+         (lambda ()
+           (when (eq +orgbrain--queued entry)
+             (setq +orgbrain--queued nil)
+             (+orgbrain--give-back input text)))))))))
 
 (with-eval-after-load 'init-pilish
   (advice-add '+pilish/send-or-interrupt :around #'+orgbrain--send-fresh))
