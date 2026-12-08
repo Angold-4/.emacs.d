@@ -125,10 +125,17 @@ paste_tmux() (
   fi
 )
 
+usage() {
+  echo "usage: clip copy|paste|backend|paste-tmux SOCKET PANE" >&2
+  exit 64
+}
+
 case "${1:-}" in
   copy)    do_copy ;;
   paste)   do_paste ;;
   backend) backend ;;
-  paste-tmux) [ "$#" -eq 3 ] && paste_tmux "$2" "$3" ;;
-  *) echo "usage: clip copy|paste|backend|paste-tmux SOCKET PANE" >&2; exit 64 ;;
+  paste-tmux)
+    if [ "$#" -ne 3 ]; then usage; fi
+    paste_tmux "$2" "$3" ;;
+  *) usage ;;
 esac

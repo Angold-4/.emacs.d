@@ -63,7 +63,9 @@
               "case \"$1\" in\n"
               "  copy)\n"
               "    if [ -n \"$FAKE_CLIP_DELAY\" ]; then sleep \"$FAKE_CLIP_DELAY\"; fi\n"
-              "    cat > \"$FAKE_CLIP_STORE\" ;;\n"
+              ;; Swap the store in whole, as a real clipboard is set: a
+              ;; paste during a copy sees the old text, never an empty file.
+              "    cat > \"$FAKE_CLIP_STORE.$$\" && mv \"$FAKE_CLIP_STORE.$$\" \"$FAKE_CLIP_STORE\" ;;\n"
               "  paste) cat \"$FAKE_CLIP_STORE\" ;;\n"
               "esac\n"))
     (set-file-modes f #o755)
@@ -221,6 +223,31 @@
     (+clipboard/set "older"))
   (+clipboard/set "newer")
   (should (equal (clipboard-test--system) "newer")))
+
+;; A copy that never finishes (e.g. powershell.exe stalls) must not hold up
+;; later copies and pastes.
+(ert-deftest clipboard-a-hung-copy-does-not-block-paste ()
+  (clipboard-test--set-system "old")
+  (let ((+clipboard-copy-timeout 0.3))
+    (let ((process-environment (cons "FAKE_CLIP_DELAY=10" process-environment)))
+      (+clipboard/set "hung"))
+    (+clipboard/set "later")
+    (let ((start (float-time)))
+      (should (+clipboard/get))           ; reads, instead of reporting empty
+      (should (< (- (float-time) start) 2)))
+    (should (equal (clipboard-test--system) "later"))
+    (should-not +clipboard--copy-process)
+    (should-not +clipboard--next-copy)))
+
+(ert-deftest clipboard-a-new-copy-replaces-a-hung-one ()
+  (clipboard-test--set-system "old")
+  (let ((+clipboard-copy-timeout 0.3))
+    (let ((process-environment (cons "FAKE_CLIP_DELAY=10" process-environment)))
+      (+clipboard/set "hung"))
+    (sleep-for 0.4)
+    (+clipboard/set "later")
+    (should (equal (clipboard-test--system) "later"))
+    (should-not +clipboard--copy-process)))
 
 ;;;; No backend
 

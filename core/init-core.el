@@ -268,6 +268,9 @@ uses `tmux load-buffer -w', which forwards OSC 52 to the outer terminal)."
              (base64-encode-string (encode-coding-string text 'utf-8) t)))
     t))
 
+(defvar +clipboard-copy-timeout 3
+  "Seconds a clipboard copy may run before it is treated as stuck and killed.")
+
 (defvar +clipboard--copy-process nil
   "The running clipboard copy, including a copy whose sentinel has yet to run.")
 
@@ -281,6 +284,7 @@ uses `tmux load-buffer -w', which forwards OSC 52 to the outer terminal)."
            (coding-system-for-write 'utf-8-unix)
            (proc (start-process "clip-copy" nil +clipboard-program "copy")))
       (setq +clipboard--copy-process proc)
+      (process-put proc 'clip-started (float-time))
       (set-process-query-on-exit-flag proc nil)
       (set-process-sentinel
        proc
@@ -297,26 +301,55 @@ uses `tmux load-buffer -w', which forwards OSC 52 to the outer terminal)."
       (process-send-string proc text)
       (process-send-eof proc))))
 
+(defun +clipboard--copy-stuck-p ()
+  "Non-nil when the running copy has outlived `+clipboard-copy-timeout'."
+  (let ((proc +clipboard--copy-process))
+    (and proc
+         (> (- (float-time) (or (process-get proc 'clip-started) 0))
+            +clipboard-copy-timeout))))
+
+(defun +clipboard--abandon-copy ()
+  "Kill the running copy and start the waiting one, if any.
+A hung helper (e.g. a stalled powershell.exe) must not hold up every later
+copy and paste for the rest of the session."
+  (let ((proc +clipboard--copy-process)
+        (next +clipboard--next-copy))
+    ;; Clear first, so the dying process's sentinel does nothing.
+    (setq +clipboard--copy-process nil
+          +clipboard--next-copy nil)
+    (when (process-live-p proc)
+      (delete-process proc))
+    (when next
+      (+clipboard--start-copy next))))
+
 (defun +clipboard/set (text)
   "Put TEXT on the system clipboard asynchronously, newest copy last.
 Falls back to OSC 52 when the clip helper reports no backend."
   (when (and text (not (string-empty-p text)))
-    (if +clipboard--copy-process
-        (setq +clipboard--next-copy text)
-      (+clipboard--start-copy text))))
+    (cond ((null +clipboard--copy-process)
+           (+clipboard--start-copy text))
+          ((+clipboard--copy-stuck-p)
+           (setq +clipboard--next-copy text)
+           (+clipboard--abandon-copy))
+          (t (setq +clipboard--next-copy text)))))
 
 (defun +clipboard--await-copy ()
-  "Return non-nil when pending clipboard copies have finished within three seconds."
-  (with-timeout (3 nil)
-    (while +clipboard--copy-process
-      (accept-process-output nil 0.05))
-    t))
+  "Wait up to `+clipboard-copy-timeout' seconds for our pending copies.
+A copy still running after that is killed (the waiting one is started), so
+a stuck helper costs one slow paste, not every paste after it."
+  (unless (with-timeout (+clipboard-copy-timeout nil)
+            (while +clipboard--copy-process
+              (accept-process-output nil 0.05))
+            t)
+    (+clipboard--abandon-copy)))
 
 (defun +clipboard/get ()
   "Return the system clipboard as a string (LF line endings), or nil.
-Wait briefly for our own pending copies before reading.  Trailing newlines are
-kept, so a copied block of lines stays a block of lines."
-  (when (and (+clipboard--await-copy) (file-executable-p +clipboard-program))
+Wait briefly for our own pending copies before reading, then read whatever the
+clipboard holds.  Trailing newlines are kept, so a copied block of lines stays
+a block of lines."
+  (+clipboard--await-copy)
+  (when (file-executable-p +clipboard-program)
     (with-temp-buffer
       (let* ((coding-system-for-read 'utf-8-unix)
              (status (call-process +clipboard-program nil (list t nil) nil "paste")))

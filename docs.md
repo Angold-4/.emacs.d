@@ -372,7 +372,7 @@ clipboard*), Windows Terminal, kitty and WezTerm. PuTTY ignores it (checked on
 0.85), so copying on a remote host reached through PuTTY stays in that host's
 tmux buffer.
 
-Tests: `emacs -Q --batch -l test/clipboard-test.el -f ert-run-tests-batch-and-exit`.
+Tests: `emacs -Q --batch -l test/clipboard-test.el -f ert-run-tests-batch-and-exit` and `bash test/clip-test.sh` (tmux paste); CI runs both on Linux and macOS (`.github/workflows/clipboard.yml`).
 
 ## Misc
 
