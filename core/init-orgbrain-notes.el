@@ -64,12 +64,13 @@ reloads Pi, so this holds for both."
 ;;;; One request at a time, each a fresh session with its own deadline
 
 (defun +orgbrain--after (chat seconds test action &optional expired)
-  "Run ACTION once TEST is true in CHAT, polling for at most SECONDS; else run EXPIRED."
+  "Run ACTION once TEST is true in CHAT, polling for at most SECONDS; else run EXPIRED.
+EXPIRED, the request's own recovery, also runs if CHAT is closed meanwhile."
   (let ((deadline (+ (float-time) seconds)) timer)
     (setq timer (run-with-timer
                  0.1 0.1
                  (lambda ()
-                   (cond ((not (buffer-live-p chat)) (cancel-timer timer))
+                   (cond ((not (buffer-live-p chat)) (cancel-timer timer) (when expired (funcall expired)))
                          ((with-current-buffer chat (funcall test)) (cancel-timer timer) (funcall action))
                          ((> (float-time) deadline) (cancel-timer timer) (when expired (funcall expired)))))))))
 
@@ -139,16 +140,17 @@ within `+orgbrain-stop-window' stops the running one. Slash commands, and
 everything outside the OrgBrain session, go through SEND as usual."
   (let* ((chat (and (+orgbrain--session-p) (pilish--get-chat-buffer)))
          (input (current-buffer))
-         (text (string-trim (buffer-string))))
+         (text (buffer-string))              ; sent byte for byte: the service judges it
+         (words (string-trim text)))
     (cond
-     ((or (null chat) (string-prefix-p "/" text)) (apply send args))
+     ((or (null chat) (string-prefix-p "/" words)) (apply send args))
      ((and (pilish--session-busy-p chat) +orgbrain--queued
            (<= (- (float-time) (cdr +orgbrain--queued)) +orgbrain-stop-window))
       ;; RET again: stop the running request (its deadline with it); the held one runs next
       (+orgbrain--cancel-deadline)
       (with-current-buffer chat (pilish-abort))
       (message "OrgBrain: stopping; your request runs next"))
-     ((string-empty-p text) nil)
+     ((string-empty-p words) nil)
      ((not (pilish--session-busy-p chat))
       (erase-buffer)
       (+orgbrain--fresh chat input text))

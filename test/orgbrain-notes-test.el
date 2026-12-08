@@ -57,7 +57,7 @@
            (let ((+orgbrain-agent-directory "/tmp/orgbrain-agent/") (+orgbrain-request-seconds 1))
              (when (get-buffer "*OrgBrain unsent*") (kill-buffer "*OrgBrain unsent*"))
              ,@body))
-       (kill-buffer chat) (kill-buffer input)
+       (when (buffer-live-p chat) (kill-buffer chat)) (kill-buffer input)
        (when (timerp +orgbrain--deadline) (cancel-timer +orgbrain--deadline)))))
 
 (defun orgbrain-test--ret (input text &optional send)
@@ -150,6 +150,23 @@
       (orgbrain-test--wait 0.6)
       (should (member "note for books/x: B" (orgbrain-test--sent)))  ; B sent when Pilish is idle
       (should (equal (with-current-buffer input (buffer-string)) "note for books/x: A")))))
+
+(ert-deftest orgbrain-closing-the-chat-keeps-the-queued-request ()
+  "Review 5: closing the chat cancelled the queue's poll; the queued text was lost."
+  (orgbrain-test--with-pilish
+    (orgbrain-test--ret input "note for books/x: A") (orgbrain-test--wait 0.3)
+    (orgbrain-test--ret input "note for books/x: B")
+    (kill-buffer chat)
+    (orgbrain-test--wait 0.3)
+    (should-not +orgbrain--queued)
+    (should (equal (with-current-buffer input (buffer-string)) "note for books/x: B"))))
+
+(ert-deftest orgbrain-the-text-is-sent-as-typed ()
+  "Review 5: RET trimmed the text before the service could judge it."
+  (orgbrain-test--with-pilish
+    (orgbrain-test--ret input "  note for books/x: A  \n")
+    (orgbrain-test--wait 0.4)
+    (should (equal (orgbrain-test--sent) '("  note for books/x: A  \n")))))
 
 (ert-deftest orgbrain-failed-text-never-joins-a-newer-draft ()
   (orgbrain-test--with-pilish
