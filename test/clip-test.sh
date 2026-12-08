@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
-# clip-test.sh — scripts/clip's tmux paste and usage, against an isolated tmux server.
+# clip-test.sh — scripts/clip's tmux paste, its SSH forward (clip serve), and
+# usage, against an isolated tmux server and a stub clipboard.
 #
-# Run: bash test/clip-test.sh   (needs tmux)
+# Run: bash test/clip-test.sh   (needs tmux and perl)
 
 set -u
 here=$(cd "$(dirname "$0")/.." && pwd)
@@ -18,7 +19,12 @@ fi
 
 tmpdir=$(mktemp -d)
 sock=$tmpdir/tmux.sock
-trap 'tmux -S "$sock" kill-server 2>/dev/null; rm -rf "$tmpdir"' EXIT
+server_pid=
+trap 'tmux -S "$sock" kill-server 2>/dev/null; [ -n "$server_pid" ] && kill "$server_pid" 2>/dev/null; rm -rf "$tmpdir"' EXIT
+
+# Nothing on the machine running the tests may answer as a clip forward.
+export CLIP_FORWARD_PORT=1 HOME=$tmpdir/home
+mkdir -p "$HOME"
 
 # A pane running cat, so pasted text echoes back and can be read off the screen.
 tmux -S "$sock" -f /dev/null new-session -d -x 80 -y 10 cat
@@ -68,5 +74,89 @@ reset
 CLIP_BACKEND=remote "$clip" paste-tmux "$sock" "$pane"; rc=$?
 if [ "$rc" -eq 2 ]; then ok "empty remote clipboard exits 2"
 else fail "empty remote clipboard exits 2" "rc=$rc"; fi
+
+echo "clip over an SSH forward (clip serve):"
+
+free_port() { perl -MIO::Socket::INET -e 'print IO::Socket::INET->new(Listen => 1, LocalAddr => "127.0.0.1", LocalPort => 0)->sockport'; }
+port=$(free_port)
+
+# The machine you sit at: a stub clipboard in a file, served on $port.
+here=$tmpdir/here
+mkdir -p "$here/bin"
+cat > "$here/bin/xclip" <<STUB
+#!/bin/sh
+case "\$*" in *-o*) cat "$here/store" ;; *) cat > "$here/store" ;; esac
+STUB
+chmod +x "$here/bin/xclip"
+: > "$here/store"
+HOME=$here CLIP_BACKEND=xclip PATH="$here/bin:$PATH" CLIP_SERVE_PORT=$port \
+  "$clip" serve 2> "$here/serve.log" &
+server_pid=$!
+for _ in 1 2 3 4 5 6 7 8 9 10; do
+  perl -MIO::Socket::IP -e 'exit !IO::Socket::IP->new(PeerHost => "127.0.0.1", PeerPort => $ARGV[0])' "$port" 2>/dev/null && break; sleep 0.2
+done
+
+# The remote host: no clipboard of its own, the server's token, and the forward
+# (here the forward port is the server's port itself; ssh would sit between).
+mkdir -p "$HOME/.config/clip"
+HOME=$here "$clip" token > "$HOME/.config/clip/token"
+remote() { CLIP_BACKEND=remote CLIP_FORWARD_PORT=$port "$clip" "$@"; }
+
+text=$(printf 'na\303\257ve \342\200\224 \344\270\255\346\226\207\nline2\n\nx'; echo .)
+text=${text%.}
+printf '%s' "$text" | remote copy; rc=$?
+if [ "$rc" -eq 0 ] && [ "$(cat "$here/store"; echo .)" = "$text." ]; then ok "remote copy lands on the served clipboard, byte for byte"
+else fail "remote copy lands on the served clipboard, byte for byte" "rc=$rc"; fi
+
+printf 'from-here\n\n' > "$here/store"
+out=$(remote paste; echo .)
+if [ "$out" = "$(printf 'from-here\n\n.')" ]; then ok "remote paste reads the served clipboard, trailing newlines kept"
+else fail "remote paste reads the served clipboard, trailing newlines kept" "got=$out"; fi
+
+reset
+CLIP_BACKEND=remote CLIP_FORWARD_PORT=$port "$clip" paste-tmux "$sock" "$pane"; rc=$?
+sleep 0.2
+if [ "$rc" -eq 0 ] && screen | grep -q from-here; then ok "tmux C-v on the remote host pastes the served clipboard"
+else fail "tmux C-v on the remote host pastes the served clipboard" "rc=$rc screen=$(screen)"; fi
+
+out=$(remote backend)
+[ "$out" = forward ] && ok "clip backend reports a working forward" || fail "clip backend reports a working forward" "$out"
+
+# A wrong token is refused, and the remote host falls back to its own clipboard.
+cp "$HOME/.config/clip/token" "$tmpdir/token.good"
+echo wrong > "$HOME/.config/clip/token"
+printf 'before\n' > "$here/store"
+printf 'intruder' | remote copy 2>/dev/null
+out=$(remote paste 2>/dev/null); rc=$?
+if [ "$(cat "$here/store")" = before ] && [ "$out" != before ]; then ok "a wrong token can neither copy nor paste"
+else fail "a wrong token can neither copy nor paste" "store=$(cat "$here/store") out=$out"; fi
+grep -q "bad token" "$here/serve.log" && ok "the refusal is logged" || fail "the refusal is logged"
+out=$(remote backend)
+[ "$out" = remote ] && ok "clip backend with a wrong token reports the local backend" || fail "clip backend with a wrong token reports the local backend" "$out"
+cp "$tmpdir/token.good" "$HOME/.config/clip/token"
+
+# No forward: the remote host uses its own clipboard (here, the tmux buffer).
+printf 'tmux-only' | TMUX=$sock,0,0 CLIP_BACKEND=remote CLIP_FORWARD_PORT=1 "$clip" copy; rc=$?
+if [ "$rc" -eq 0 ] && [ "$(tmux -S "$sock" save-buffer -)" = tmux-only ] && [ "$(cat "$here/store")" = before ]; then
+  ok "no forward: copy falls back to the host's own clipboard"
+else fail "no forward: copy falls back to the host's own clipboard" "rc=$rc"; fi
+
+# Only a host with a clipboard of its own serves one.
+out=$(CLIP_BACKEND=remote CLIP_SERVE_PORT=$(free_port) "$clip" serve 2>&1); rc=$?
+if [ "$rc" -eq 2 ] && [[ $out == *"no clipboard"* ]]; then ok "a host without a clipboard refuses to serve"
+else fail "a host without a clipboard refuses to serve" "rc=$rc out=$out"; fi
+
+# --background is a no-op while a server is up.
+HOME=$here CLIP_BACKEND=xclip PATH="$here/bin:$PATH" CLIP_SERVE_PORT=$port "$clip" serve --background; rc=$?
+sleep 0.3
+if [ "$rc" -eq 0 ] && [ "$(grep -c listening "$here/serve.log")" -eq 1 ] \
+   && ! grep -q "cannot listen" "$here/.local/state/clip/serve.log" 2>/dev/null; then
+  ok "serve --background leaves a running server alone"
+else fail "serve --background leaves a running server alone" "rc=$rc"; fi
+
+# The remote host never makes a token of its own.
+out=$(HOME=$tmpdir/fresh CLIP_BACKEND=remote "$clip" token 2>&1); rc=$?
+if [ "$rc" -eq 2 ] && [ ! -e "$tmpdir/fresh/.config/clip/token" ]; then ok "clip token on a remote host does not invent one"
+else fail "clip token on a remote host does not invent one" "rc=$rc out=$out"; fi
 
 [ "$fails" -eq 0 ] && echo "all passed" || { echo "$fails failed"; exit 1; }

@@ -362,17 +362,52 @@ Everything goes through one helper, `scripts/clip` (`clip copy` / `clip paste`, 
 | WSL | Windows clipboard via PowerShell (UTF-8 safe, CRLF on the Windows side) |
 | macOS | `pbcopy` / `pbpaste` |
 | Linux desktop | `wl-copy` / `xclip` / `xsel` |
-| Remote SSH host | Copy: tmux buffer + OSC 52 to your terminal. Paste: tmux buffer |
+| SSH session with a clipboard forward | The machine you sit at, through `clip serve` (below) |
+| Remote SSH host, no forward | Copy: tmux buffer + OSC 52 to your terminal. Paste: tmux buffer |
 
-A remote host cannot read the clipboard of the machine you are sitting at, so
-to paste local text there use the terminal's paste (PuTTY `Ctrl+Shift+V`,
-macOS `Cmd+V`); it arrives as a bracketed paste in Emacs and the shell alike.
-OSC 52 works in iTerm2 (enable *Applications in terminal may access
-clipboard*), Windows Terminal, kitty and WezTerm. PuTTY ignores it (checked on
-0.85), so copying on a remote host reached through PuTTY stays in that host's
-tmux buffer.
+### The clipboard over SSH and PuTTY
 
-Tests: `emacs -Q --batch -l test/clipboard-test.el -f ert-run-tests-batch-and-exit` and `bash test/clip-test.sh` (tmux paste); CI runs both on Linux and macOS (`.github/workflows/clipboard.yml`).
+A remote host cannot read the clipboard of the machine you sit at by itself,
+and PuTTY ignores OSC 52 (checked on 0.85). So the machine you sit at serves
+its clipboard, and each SSH session forwards a port back to it:
+
+- **Here** (WSL or macOS): `clip serve` listens on `127.0.0.1:2491`. tmux
+  starts it (`clip serve --background`); run that yourself if you work without
+  tmux. On WSL, Windows' own `127.0.0.1:2491` reaches it too, which is what
+  PuTTY connects to.
+- **The tunnel**, once per saved session:
+  - PuTTY: *Connection > SSH > Tunnels*, source port `2492`, destination
+    `127.0.0.1:2491`, *Remote*, *Add*, then save the session.
+  - OpenSSH: `RemoteForward 2492 127.0.0.1:2491` under the host in `~/.ssh/config`.
+  - One more hop from there: `RemoteForward 2492 127.0.0.1:2492`.
+- **There**: `clip` (so `C-y`/`C-v` in Emacs and tmux) tries the forward first,
+  and falls back to the host's own clipboard when nothing answers. This holds
+  even on a host with a clipboard of its own, such as another WSL machine:
+  over SSH the clipboard is the one in front of you.
+
+Requests carry a token, because any user of the remote host can reach its
+loopback port. `clip serve` makes `~/.config/clip/token`; install it once on
+each host:
+
+```sh
+clip token | ssh HOST 'umask 077; mkdir -p ~/.config/clip && cat > ~/.config/clip/token'
+```
+
+`clip backend` on the remote host prints `forward` when it all works. If it
+does not: is the session's tunnel there, the token the same, and `clip serve`
+running here? On a WSL host in mirrored networking mode, connections to
+`127.0.0.1` may hang; `clip` gives up on them after a second and also tries
+`::1`, so ask for the forward on `::1` there (OpenSSH:
+`RemoteForward [::1]:2492 127.0.0.1:2491`), notably behind Tailscale SSH, which
+listens on the address you name only.
+
+Without a forward, paste local text with the terminal's paste (PuTTY
+`Ctrl+Shift+V`, macOS `Cmd+V`); it arrives as a bracketed paste in Emacs and
+the shell alike. OSC 52 still carries copies out in iTerm2 (enable
+*Applications in terminal may access clipboard*), Windows Terminal, kitty and
+WezTerm.
+
+Tests: `emacs -Q --batch -l test/clipboard-test.el -f ert-run-tests-batch-and-exit` and `bash test/clip-test.sh` (tmux paste, `clip serve` and the forward); CI runs both on Linux and macOS (`.github/workflows/clipboard.yml`).
 
 ## Misc
 
