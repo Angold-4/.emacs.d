@@ -5,6 +5,8 @@
 #   clip paste   > text     print the system clipboard
 #   clip backend            print which backend this host uses
 #   clip paste-tmux SOCKET PANE  paste into a tmux pane with bracketed paste
+#   clip serve [--background]    serve this host's clipboard to SSH sessions
+#   clip token              print the token SSH hosts need (see below)
 #
 # "System clipboard" means the clipboard of the machine you are sitting at:
 #
@@ -20,6 +22,24 @@
 #            local clipboard, so use the terminal's own paste there
 #            (PuTTY Ctrl+Shift+V, macOS Cmd+V).
 #
+# Over SSH (and PuTTY), the clipboard of the machine you sit at is reached
+# through a port forward, whatever the remote host is (even another WSL box
+# with a Windows clipboard of its own):
+#
+#   here     `clip serve` listens on 127.0.0.1:2491 (tmux starts it).
+#   tunnel   the SSH session forwards the remote's 127.0.0.1:2492 back to it:
+#              PuTTY    Connection > SSH > Tunnels: source 2492,
+#                       destination 127.0.0.1:2491, Remote
+#              OpenSSH  RemoteForward 2492 127.0.0.1:2491
+#            (one more hop: RemoteForward 2492 127.0.0.1:2492)
+#   there    `clip` tries port 2492 (::1, then 127.0.0.1) first; its own
+#            clipboard is the fallback when nothing answers.
+#
+# Requests carry a token (~/.config/clip/token, made by `clip serve`), since
+# any user on the remote host can reach its loopback port.  Install it once
+# per host:  clip token | ssh HOST 'umask 077; mkdir -p ~/.config/clip &&
+#            cat > ~/.config/clip/token'
+#
 # Inside tmux, copy also fills the tmux paste buffer (prefix P pastes it).
 # Line endings are LF on the Unix side and CRLF on the Windows clipboard.
 #
@@ -32,6 +52,10 @@
 set -uo pipefail
 
 PS_EXE=/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe
+SERVE_PORT=${CLIP_SERVE_PORT:-2491}     # where `clip serve` listens
+FORWARD_PORT=${CLIP_FORWARD_PORT:-2492} # where an SSH session forwards it
+TOKEN_FILE=${CLIP_TOKEN_FILE:-${XDG_CONFIG_HOME:-$HOME/.config}/clip/token}
+SELF=$(cd "$(dirname "$0")" && pwd)/$(basename "$0")
 
 is_wsl() {
   [ -e /proc/sys/fs/binfmt_misc/WSLInterop ] || grep -qi microsoft /proc/sys/kernel/osrelease 2>/dev/null
@@ -58,10 +82,73 @@ osc52_to_tty() {
   { printf '\033]52;c;%s\a' "$b64" > /dev/tty; } 2>/dev/null || return 2
 }
 
+# The clipboard of the machine you sit at, through an SSH port forward.
+# CLIP_NO_FORWARD is set by `clip serve` for its own calls.
+forward_ready() {
+  [ -z "${CLIP_NO_FORWARD:-}" ] && [ -s "$TOKEN_FILE" ]
+}
+
+# Client side of `clip serve`.  Perl rather than bash's /dev/tcp, for a connect
+# timeout: on some hosts (WSL in mirrored networking mode) a connect to
+# 127.0.0.1 hangs instead of failing, which must not freeze a copy or a paste.
+# Both loopback families are tried, as a forward may listen on only one.
+FORWARD_PL='
+use strict; use warnings; use IO::Socket::IP;
+my ($port, $tokfile, $op, $file) = @ARGV;
+$SIG{ALRM} = sub { exit 1 };
+alarm 15;
+open my $tf, "<", $tokfile or exit 1;
+my $tok = <$tf> // ""; chomp $tok; close $tf;
+my $c;
+for my $host ("::1", "127.0.0.1") {
+  $c = IO::Socket::IP->new(PeerHost => $host, PeerPort => $port, Timeout => 1) and last;
+}
+$c or exit 1;
+binmode $c; binmode STDOUT;
+if ($op eq "copy") {
+  open my $f, "<", $file or exit 1; binmode $f;
+  local $/; my $d = <$f> // ""; close $f;
+  print $c "$tok copy ", length($d), "\n", $d;
+  my $r = <$c> // "";
+  exit($r eq "ok\n" ? 0 : 1);
+}
+if ($op eq "ping") {
+  print $c "$tok ping\n";
+  my $r = <$c> // "";
+  exit($r eq "ok\n" ? 0 : 1);
+}
+print $c "$tok paste\n";
+my $r = <$c> // "";
+$r eq "ok\n" or exit 1;
+local $/; my $d = <$c> // "";
+print $d;'
+
+forward_copy() {  # FILE
+  forward_ready && command -v perl >/dev/null || return 1
+  perl -e "$FORWARD_PL" "$FORWARD_PORT" "$TOKEN_FILE" copy "$1" 2>/dev/null
+}
+
+forward_ping() {
+  forward_ready && command -v perl >/dev/null || return 1
+  perl -e "$FORWARD_PL" "$FORWARD_PORT" "$TOKEN_FILE" ping 2>/dev/null
+}
+
+forward_paste() {
+  forward_ready && command -v perl >/dev/null || return 1
+  perl -e "$FORWARD_PL" "$FORWARD_PORT" "$TOKEN_FILE" paste 2>/dev/null
+}
+
 do_copy() {
   local tmp rc=0
   tmp=$(mktemp) || return 2
   cat > "$tmp"
+  if forward_copy "$tmp"; then
+    if [ -z "${CLIP_SKIP_TMUX:-}" ] && in_tmux; then
+      tmux load-buffer - < "$tmp" 2>/dev/null
+    fi
+    rm -f "$tmp"
+    return 0
+  fi
   case "$(backend)" in
     wsl)
       # Read UTF-8 from stdin, normalise to CRLF, set the Windows clipboard.
@@ -93,6 +180,7 @@ do_copy() {
 }
 
 do_paste() {
+  forward_paste && return 0
   case "$(backend)" in
     wsl)
       "$PS_EXE" -NoProfile -NonInteractive -Command '
@@ -125,15 +213,102 @@ paste_tmux() (
   fi
 )
 
+ensure_token() {
+  [ -s "$TOKEN_FILE" ] && return 0
+  ( umask 077
+    mkdir -p "$(dirname "$TOKEN_FILE")" &&
+      od -An -tx1 -N16 /dev/urandom | tr -d ' \n' > "$TOKEN_FILE" )
+}
+
+serving() {
+  perl -MIO::Socket::IP -e 'exit !IO::Socket::IP->new(PeerHost => "127.0.0.1", PeerPort => $ARGV[0], Timeout => 1)' "$SERVE_PORT" 2>/dev/null
+}
+
+# One connection at a time: "TOKEN copy LEN\n" + LEN bytes, answered "ok" or
+# "err"; "TOKEN paste\n", answered "ok\n" + the text, or "err"; "TOKEN ping\n",
+# answered "ok".  A wrong token is answered "denied".
+SERVER_PL='
+use strict; use warnings; use IO::Socket::INET;
+my ($clip, $tokfile, $port) = @ARGV;
+$SIG{PIPE} = "IGNORE";
+$ENV{CLIP_NO_FORWARD} = 1;
+my $srv = IO::Socket::INET->new(LocalAddr => "127.0.0.1", LocalPort => $port,
+                                Listen => 8, ReuseAddr => 1)
+  or die "clip serve: cannot listen on 127.0.0.1:$port: $!\n";
+print STDERR "clip serve: listening on 127.0.0.1:$port\n";
+while (1) {
+  my $c = $srv->accept or next;
+  binmode $c;
+  eval {
+    local $SIG{ALRM} = sub { die "timeout\n" };
+    alarm 15;
+    open my $tf, "<", $tokfile or die "token: $!\n";
+    my $tok = <$tf> // ""; close $tf; chomp $tok;
+    my $line = <$c>; defined $line or die "no request\n"; chomp $line;
+    my ($t, $op, $len) = split / /, $line;
+    $op //= "";
+    if ($tok eq "" or not defined $t or $t ne $tok) { print $c "denied\n"; die "bad token\n" }
+    if ($op eq "copy" and defined $len and $len =~ /^\d+$/ and $len <= 64 << 20) {
+      my $data = "";
+      while (length $data < $len) {
+        read($c, $data, $len - length $data, length $data) or die "short copy\n";
+      }
+      open my $p, "|-", $clip, "copy" or die "clip copy: $!\n";
+      binmode $p; print $p $data; close $p;
+      print $c ($? == 0 ? "ok\n" : "err\n");
+    } elsif ($op eq "ping") {
+      print $c "ok\n";
+    } elsif ($op eq "paste") {
+      open my $p, "-|", $clip, "paste" or die "clip paste: $!\n";
+      binmode $p; local $/; my $d = <$p>; close $p;
+      if ($? == 0) { print $c "ok\n", $d // "" } else { print $c "err\n" }
+    } else { print $c "err\n" }
+    alarm 0;
+  };
+  alarm 0;
+  print STDERR "clip serve: $@" if $@;
+  close $c;
+}'
+
+serve() {
+  if ! command -v perl >/dev/null; then
+    echo "clip serve: needs perl" >&2
+    return 2
+  fi
+  if [ "$(CLIP_NO_FORWARD=1 backend)" = remote ]; then
+    echo "clip serve: this host has no clipboard of its own to serve" >&2
+    return 2
+  fi
+  ensure_token || return 2
+  if [ "${1:-}" = --background ]; then
+    serving && return 0
+    local log=${XDG_STATE_HOME:-$HOME/.local/state}/clip/serve.log
+    mkdir -p "$(dirname "$log")"
+    nohup "$SELF" serve >> "$log" 2>&1 < /dev/null &
+    return 0
+  fi
+  CLIP_NO_FORWARD=1 exec perl -e "$SERVER_PL" "$SELF" "$TOKEN_FILE" "$SERVE_PORT"
+}
+
 usage() {
-  echo "usage: clip copy|paste|backend|paste-tmux SOCKET PANE" >&2
+  echo "usage: clip copy|paste|backend|paste-tmux SOCKET PANE|serve [--background]|token" >&2
   exit 64
 }
 
 case "${1:-}" in
   copy)    do_copy ;;
   paste)   do_paste ;;
-  backend) backend ;;
+  backend)
+    # "forward" when an SSH forward to `clip serve` answers with our token.
+    if forward_ping; then echo forward; else backend; fi ;;
+  serve)   serve "${2:-}" ;;
+  token)
+    # Only the serving host makes a token; elsewhere it must be installed.
+    if [ ! -s "$TOKEN_FILE" ] && [ "$(CLIP_NO_FORWARD=1 backend)" = remote ]; then
+      echo "clip token: no token here; install the one from the machine you sit at" >&2
+      exit 2
+    fi
+    ensure_token && cat "$TOKEN_FILE" && echo ;;
   paste-tmux)
     if [ "$#" -ne 3 ]; then usage; fi
     paste_tmux "$2" "$3" ;;
