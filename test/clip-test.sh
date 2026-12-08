@@ -24,6 +24,8 @@ trap 'tmux -S "$sock" kill-server 2>/dev/null; [ -n "$server_pid" ] && kill "$se
 
 # Nothing on the machine running the tests may answer as a clip forward.
 export CLIP_FORWARD_PORT=1 HOME=$tmpdir/home
+# Token and log paths follow HOME only (CI runners set XDG_CONFIG_HOME).
+unset XDG_CONFIG_HOME XDG_STATE_HOME CLIP_TOKEN_FILE CLIP_SERVE_PORT
 mkdir -p "$HOME"
 
 # A pane running cat, so pasted text echoes back and can be read off the screen.
