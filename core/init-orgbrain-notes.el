@@ -88,14 +88,16 @@ this one, so it never stops a later request.")
   (when (timerp +orgbrain--deadline) (cancel-timer +orgbrain--deadline))
   (setq +orgbrain--deadline nil))
 
-(defun +orgbrain--fresh (chat input send args)
-  "Start a fresh session in CHAT, SEND the INPUT buffer, and bound the request."
+(defun +orgbrain--fresh (chat input text)
+  "Start a fresh session in CHAT and send TEXT, the bytes taken at RET, then bound it.
+TEXT goes straight to the chat, never back through INPUT, so what the owner
+types meanwhile stays in INPUT as a draft and is never added to it."
   (+orgbrain--cancel-deadline)
   (with-current-buffer input (pilish-new-session))
   (+orgbrain--after
    chat 10 (lambda () (not (pilish--session-transition-active-p)))
    (lambda ()
-     (with-current-buffer input (apply send args))
+     (with-current-buffer chat (pilish--prepare-and-send text))
      (let (timer)
        (setq timer
              (run-with-timer
@@ -106,53 +108,56 @@ this one, so it never stops a later request.")
                   (when (and (buffer-live-p chat) (pilish--session-busy-p chat))
                     (with-current-buffer chat (pilish-abort))
                     (message "OrgBrain: no answer within %s s; stopped" +orgbrain-request-seconds))))))
-       (setq +orgbrain--deadline timer)))))
+       (setq +orgbrain--deadline timer)))
+   (lambda () (+orgbrain--give-back input text))))
 
-(defun +orgbrain--run-queued (chat input send args)
+(defun +orgbrain--run-queued (chat input)
   "Run the held request, if any, as a fresh request of its own."
-  (when (and +orgbrain--queued (buffer-live-p input))
+  (when +orgbrain--queued
     (let ((text (car +orgbrain--queued)))
       (setq +orgbrain--queued nil)
-      (with-current-buffer input
-        (goto-char (point-min))
-        (insert text)
-        (+orgbrain--fresh chat input send args)))))
+      (+orgbrain--fresh chat input text))))
 
-(defun +orgbrain--give-back (input)
-  "Put the held request back in INPUT rather than lose it."
-  (when (and +orgbrain--queued (buffer-live-p input))
+(defun +orgbrain--give-back (input text)
+  "Put TEXT, a request that could not be sent, back at the top of INPUT rather than lose it."
+  (setq +orgbrain--queued nil)
+  (when (buffer-live-p input)
     (with-current-buffer input
       (goto-char (point-min))
-      (insert (car +orgbrain--queued)))
-    (setq +orgbrain--queued nil)
-    (message "OrgBrain: the running request did not end; your text is back in the input")))
+      (insert text (if (string-empty-p (string-trim (buffer-string))) "" "\n\n"))))
+  (message "OrgBrain: the request could not be sent; its text is back in the input"))
 
 (defun +orgbrain--send-fresh (send &rest args)
   "In the OrgBrain session every request is a fresh session with its own deadline.
-While one runs, RET holds the next (it runs, fresh and bounded, when this one
-ends), and RET again within `+orgbrain-stop-window' stops the running one.
-Elsewhere, just SEND."
-  (let ((chat (and (+orgbrain--session-p) (pilish--get-chat-buffer)))
-        (input (current-buffer)))
+The text is taken at RET and sent as it was then. While one request runs, RET
+holds the next (it runs, fresh and bounded, when this one ends), and RET again
+within `+orgbrain-stop-window' stops the running one. Slash commands, and
+everything outside the OrgBrain session, go through SEND as usual."
+  (let* ((chat (and (+orgbrain--session-p) (pilish--get-chat-buffer)))
+         (input (current-buffer))
+         (text (string-trim (buffer-string))))
     (cond
-     ((null chat) (apply send args))
-     ((not (pilish--session-busy-p chat))
-      (+orgbrain--fresh chat input send args))
-     ((and +orgbrain--queued (<= (- (float-time) (cdr +orgbrain--queued)) +orgbrain-stop-window))
+     ((or (null chat) (string-prefix-p "/" text)) (apply send args))
+     ((and (pilish--session-busy-p chat) +orgbrain--queued
+           (<= (- (float-time) (cdr +orgbrain--queued)) +orgbrain-stop-window))
       ;; RET again: stop the running request (its deadline with it); the held one runs next
       (+orgbrain--cancel-deadline)
       (with-current-buffer chat (pilish-abort))
       (message "OrgBrain: stopping; your request runs next"))
+     ((string-empty-p text) nil)
+     ((not (pilish--session-busy-p chat))
+      (erase-buffer)
+      (+orgbrain--fresh chat input text))
+     (+orgbrain--queued
+      (message "OrgBrain: one request is already waiting; send this one after it"))
      (t
-      (let ((text (buffer-string)))
-        (unless (or (string-empty-p (string-trim text)) +orgbrain--queued)
-          (setq +orgbrain--queued (cons text (float-time)))
-          (erase-buffer)
-          (message "OrgBrain: queued; it runs as a fresh request when this one ends (RET again to stop this one)")
-          (+orgbrain--after
-           chat (+ +orgbrain-request-seconds 30) (lambda () (not (pilish--session-busy-p chat)))
-           (lambda () (+orgbrain--run-queued chat input send args))
-           (lambda () (+orgbrain--give-back input)))))))))
+      (setq +orgbrain--queued (cons text (float-time)))
+      (erase-buffer)
+      (message "OrgBrain: queued; it runs as a fresh request when this one ends (RET again to stop this one)")
+      (+orgbrain--after
+       chat (+ +orgbrain-request-seconds 30) (lambda () (not (pilish--session-busy-p chat)))
+       (lambda () (+orgbrain--run-queued chat input))
+       (lambda () (+orgbrain--give-back input text)))))))
 
 (with-eval-after-load 'init-pilish
   (advice-add '+pilish/send-or-interrupt :around #'+orgbrain--send-fresh))

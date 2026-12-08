@@ -1,0 +1,22 @@
+;;; orgbrain-notes-deadline-test.el --- an old deadline never stops a later request  -*- lexical-binding: t; -*-
+;; Run from the repo root: emacs -Q --batch -l test/orgbrain-notes-deadline-test.el
+(defvar aborts 0) (defvar busy nil) (defvar sent 0)
+(defun pilish--get-chat-buffer () (get-buffer-create "chat"))
+(defun pilish--session-busy-p (_) busy)
+(defun pilish-new-session () nil)
+(defun pilish--session-transition-active-p () nil)
+(defun pilish--prepare-and-send (_) (setq sent (1+ sent) busy t))
+(defun pilish-abort () (setq aborts (1+ aborts) busy nil))
+(load-file "core/init-orgbrain-notes.el")
+(defun +orgbrain--session-p () t)
+(setq +orgbrain-request-seconds 0.5)
+(defun ret (text) (with-current-buffer (get-buffer-create "input") (erase-buffer) (insert text) (+orgbrain--send-fresh #'ignore)))
+(defun wait (s) (dotimes (_ (round (* s 10))) (sleep-for 0.1)))
+;; request A, then it finishes; 0.3 s later request B starts: A's old timer must not stop B
+(ret "A") (wait 0.3) (setq busy nil)
+(ret "B") (wait 0.4)
+(message "after A's deadline: sent=%d aborts=%d busy=%s" sent aborts busy)
+(unless (and (= sent 2) (= aborts 0) busy) (kill-emacs 1))
+(wait 0.5)
+(unless (= aborts 1) (kill-emacs 1))
+(message "PASS")
