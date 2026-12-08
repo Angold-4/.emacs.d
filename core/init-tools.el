@@ -207,24 +207,27 @@
         (eshell-bol)
         (kill-line)))
     
-    ;; Paste function for eshell (with WSL support)
+    ;; Paste at the eshell prompt: p from the Emacs kill ring, C-v from the
+    ;; system clipboard (the same split as every other buffer).
     (defun +eshell/paste ()
-      "Paste from system clipboard at eshell prompt.
-Supports WSL by using powershell.exe to access Windows clipboard."
+      "Paste the latest Emacs kill at the eshell prompt."
       (interactive)
       (goto-char (point-max))
-      (let ((clip (+clipboard/get)))
-        (if (and clip (not (string-empty-p clip)))
-            (insert clip)
-          (message "Clipboard is empty"))))
-    
-    ;; p to paste from clipboard (go to prompt first)
+      (insert (current-kill 0)))
+
+    (defun +eshell/paste-system ()
+      "Paste the system clipboard at the eshell prompt."
+      (interactive)
+      (goto-char (point-max))
+      (+clipboard/paste))
+
     ;; Use define-key directly on the local map for higher priority
     (define-key evil-normal-state-local-map (kbd "p") '+eshell/paste)
     (define-key evil-normal-state-local-map (kbd "P") '+eshell/paste)
+    (define-key evil-normal-state-local-map (kbd "C-v") '+eshell/paste-system)
     
-    ;; C-v to paste in insert mode (common shortcut)
-    (define-key evil-insert-state-local-map (kbd "C-v") '+eshell/paste)))
+    ;; C-v to paste the system clipboard in insert mode
+    (define-key evil-insert-state-local-map (kbd "C-v") '+eshell/paste-system)))
 
 ;; Add our Evil setup to eshell-mode-hook
 (add-hook 'eshell-mode-hook #'+eshell/evil-setup)
@@ -602,15 +605,20 @@ may advance that window's snapshot.  Other visible vterms are restored."
     ;; which align the shell cursor to point via `vterm-goto-char' instead
     ;; of jumping to end-of-buffer.
 
-    ;; Paste from host clipboard in normal mode (WSL → Windows, etc.)
+    ;; p pastes the Emacs kill ring, C-v the system clipboard — the same
+    ;; split as every other buffer (see init-evil.el).  Sent as a bracketed
+    ;; paste so the shell does not run a multi-line paste line by line.
     (evil-local-set-key 'normal (kbd "p")
       (lambda () (interactive)
-        (vterm-send-string (or (ignore-errors (+clipboard/get)) (current-kill 0)))))
+        (vterm-send-string (current-kill 0) t)))
 
-    ;; C-v to paste in insert mode
-    (evil-local-set-key 'insert (kbd "C-v")
-      (lambda () (interactive)
-        (vterm-send-string (or (ignore-errors (+clipboard/get)) (current-kill 0)))))
+    (let ((paste-system
+           (lambda () (interactive)
+             (if-let ((clip (+clipboard/get)))
+                 (vterm-send-string clip t)
+               (message "System clipboard is empty or unreachable from this host")))))
+      (evil-local-set-key 'normal (kbd "C-v") paste-system)
+      (evil-local-set-key 'insert (kbd "C-v") paste-system))
 
     ;; Special keys that evil's insert-state map shadows by default.
     ;; Without these, RET / TAB / Backspace try to edit the (read-only)

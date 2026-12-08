@@ -222,16 +222,6 @@ This command does the inverse of `fill-region'."
                            (shell-command-to-string "uname -r"))))
   "Non-nil if running inside WSL.")
 
-(defun +clipboard/wsl-executable (basename)
-  "Return a usable path for Windows program BASENAME from WSL, or nil.
-Checks Emacs `exec-path'/PATH first, then standard System32 locations."
-  (or (executable-find basename)
-      (let ((system32 (expand-file-name basename "/mnt/c/Windows/System32/")))
-        (when (file-executable-p system32) system32))
-      (when (string-equal basename "powershell.exe")
-        (let ((full "/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe"))
-          (when (file-executable-p full) full)))))
-
 ;; Open URLs in the Windows host browser (Chrome) from WSL2.
 (when +is-wsl
   (setq browse-url-generic-program "/mnt/c/Program Files/Google/Chrome/Application/chrome.exe"
@@ -241,143 +231,156 @@ Checks Emacs `exec-path'/PATH first, then standard System32 locations."
 ;; Clipboard integration
 ;; =============================================================================
 ;;
-;; C-y in evil visual mode (`+copy-to-system-clipboard') and normal yank (C-y in
-;; insert) share these helpers so WSL Emacs can exchange text with the Windows
-;; host clipboard (clip.exe / PowerShell), macOS (pbcopy/pbpaste), and native
-;; Linux (wl-copy/xclip).  tmux paste buffer is an extra channel when in tmux.
+;; Two separate clipboards, on purpose:
+;;
+;;   Emacs kill ring    y / d / p and friends.  Instant, keeps Evil's line
+;;                      shape, never leaves Emacs.
+;;   System clipboard   the clipboard of the machine you sit at.  Visual C-y
+;;                      copies to it; C-v pastes from it (see init-evil.el).
+;;
+;; Every host goes through one helper, scripts/clip, shared with tmux and the
+;; shell: Windows clipboard from WSL (PowerShell, UTF-8 safe), pbcopy/pbpaste
+;; on macOS, wl-copy/xclip on Linux desktops, and on remote SSH hosts the tmux
+;; buffer plus OSC 52 to your terminal.  When the helper has no way to reach a
+;; clipboard (remote host, no tmux), Emacs sends OSC 52 to the terminal itself.
 
-(defun +clipboard/pipe-to (text program &rest args)
-  "Pipe TEXT to PROGRAM via stdin, silently skipping if PROGRAM is missing."
-  (when-let ((cmd (or (and (file-name-absolute-p program)
-                           (file-executable-p program)
-                           program)
-                      (executable-find program))))
-    (condition-case err
-        (let ((process-connection-type nil))
-          (let ((proc (apply #'start-process program nil cmd args)))
-            (process-send-string proc text)
-            (process-send-eof proc)))
-      (error
-       (message "Clipboard copy failed (%s): %s"
-                cmd (error-message-string err))))))
+(defvar +clipboard-program
+  (expand-file-name "scripts/clip" user-emacs-directory)
+  "Path of the clip helper used for the system clipboard.")
+
+;; Keep the kill ring and the system clipboard apart: plain kills and yanks
+;; never call out to PowerShell/pbcopy, and never emit OSC 52 behind your back.
+(setq select-enable-clipboard nil
+      select-enable-primary nil
+      save-interprogram-paste-before-kill nil
+      interprogram-cut-function nil
+      interprogram-paste-function nil)
+
+(defun +clipboard--osc52 (text)
+  "Send TEXT to the terminal's clipboard with OSC 52.
+Works in terminals that allow it (iTerm2, Windows Terminal, kitty, WezTerm);
+PuTTY ignores it.  Only reached when scripts/clip cannot copy, i.e. outside
+tmux on a host with no clipboard of its own (inside tmux the helper already
+uses `tmux load-buffer -w', which forwards OSC 52 to the outer terminal)."
+  (unless (display-graphic-p)
+    (send-string-to-terminal
+     (format "\e]52;c;%s\a"
+             (base64-encode-string (encode-coding-string text 'utf-8) t)))
+    t))
+
+(defvar +clipboard-copy-timeout 3
+  "Seconds a clipboard copy may run before it is treated as stuck and killed.")
+
+(defvar +clipboard--copy-process nil
+  "The running clipboard copy, including a copy whose sentinel has yet to run.")
+
+(defvar +clipboard--next-copy nil
+  "Latest clipboard text requested while a copy is running.")
+
+(defun +clipboard--start-copy (text)
+  (if (not (file-executable-p +clipboard-program))
+      (+clipboard--osc52 text)
+    (let* ((process-connection-type nil)
+           (coding-system-for-write 'utf-8-unix)
+           (proc (start-process "clip-copy" nil +clipboard-program "copy")))
+      (setq +clipboard--copy-process proc)
+      (process-put proc 'clip-started (float-time))
+      (set-process-query-on-exit-flag proc nil)
+      (set-process-sentinel
+       proc
+       (lambda (p _event)
+         (when (and (eq p +clipboard--copy-process)
+                    (memq (process-status p) '(exit signal)))
+           (let ((next +clipboard--next-copy))
+             (setq +clipboard--copy-process nil
+                   +clipboard--next-copy nil)
+             (cond (next (+clipboard--start-copy next))
+                   ((and (eq (process-status p) 'exit)
+                         (= (process-exit-status p) 2))
+                    (+clipboard--osc52 text)))))))
+      (process-send-string proc text)
+      (process-send-eof proc))))
+
+(defun +clipboard--copy-stuck-p ()
+  "Non-nil when the running copy has outlived `+clipboard-copy-timeout'."
+  (let ((proc +clipboard--copy-process))
+    (and proc
+         (> (- (float-time) (or (process-get proc 'clip-started) 0))
+            +clipboard-copy-timeout))))
+
+(defun +clipboard--abandon-copy ()
+  "Kill the running copy and start the waiting one, if any.
+A hung helper (e.g. a stalled powershell.exe) must not hold up every later
+copy and paste for the rest of the session."
+  (let ((proc +clipboard--copy-process)
+        (next +clipboard--next-copy))
+    ;; Clear first, so the dying process's sentinel does nothing.
+    (setq +clipboard--copy-process nil
+          +clipboard--next-copy nil)
+    (when (process-live-p proc)
+      (delete-process proc))
+    (when next
+      (+clipboard--start-copy next))))
 
 (defun +clipboard/set (text)
-  "Put TEXT on the host system clipboard when a backend is available."
+  "Put TEXT on the system clipboard asynchronously, newest copy last.
+Falls back to OSC 52 when the clip helper reports no backend."
   (when (and text (not (string-empty-p text)))
-    (let ((pipe (lambda (program &rest args)
-                  (apply #'+clipboard/pipe-to text program args))))
-      (cond
-       ;; WSL → Windows clipboard (clip.exe preferred; PowerShell fallback)
-       (+is-wsl
-        (let ((clip (+clipboard/wsl-executable "clip.exe"))
-              (ps (+clipboard/wsl-executable "powershell.exe")))
-          (cond (clip (funcall pipe clip))
-                (ps (+clipboard/pipe-to text ps "-NoProfile" "-Command"
-                                        "$input = [Console]::In.ReadToEnd(); Set-Clipboard -Value $input")))))
-       ((eq system-type 'darwin)
-        (when (executable-find "pbcopy")
-          (funcall pipe "pbcopy")))
-       ((eq system-type 'gnu/linux)
-        (cond ((executable-find "wl-copy")
-               (funcall pipe "wl-copy"))
-              ((executable-find "xclip")
-               (funcall pipe "xclip" "-selection" "clipboard"))
-              ((executable-find "xsel")
-               (funcall pipe "xsel" "--clipboard" "--input"))))))))
+    (cond ((null +clipboard--copy-process)
+           (+clipboard--start-copy text))
+          ((+clipboard--copy-stuck-p)
+           (setq +clipboard--next-copy text)
+           (+clipboard--abandon-copy))
+          (t (setq +clipboard--next-copy text)))))
+
+(defun +clipboard--await-copy ()
+  "Wait up to `+clipboard-copy-timeout' seconds for our pending copies.
+A copy still running after that is killed (the waiting one is started), so
+a stuck helper costs one slow paste, not every paste after it."
+  (unless (with-timeout (+clipboard-copy-timeout nil)
+            (while +clipboard--copy-process
+              (accept-process-output nil 0.05))
+            t)
+    (+clipboard--abandon-copy)))
 
 (defun +clipboard/get ()
-  "Return text from the host system clipboard, or nil if unavailable."
-  (ignore-errors
-    (let ((clip
-           (cond
-            ;; WSL → Windows clipboard
-            (+is-wsl
-             (let ((ps (+clipboard/wsl-executable "powershell.exe")))
-               (when ps
-                 (or (shell-command-to-string
-                      (format "%s -NoProfile -STA -Command \"Get-Clipboard -Raw\" 2>/dev/null"
-                              (shell-quote-argument ps)))
-                     (shell-command-to-string
-                      (format "%s -NoProfile -STA -Command \"Get-Clipboard\" 2>/dev/null"
-                              (shell-quote-argument ps))))))
-            ((eq system-type 'darwin)
-             (when (executable-find "pbpaste")
-               (shell-command-to-string "pbpaste")))
-            ((and (eq system-type 'gnu/linux) (executable-find "wl-paste"))
-             (shell-command-to-string "wl-paste --no-newline 2>/dev/null"))
-            ((and (eq system-type 'gnu/linux) (executable-find "xclip"))
-             (shell-command-to-string "xclip -selection clipboard -o 2>/dev/null"))
-            ((and (eq system-type 'gnu/linux) (executable-find "xsel"))
-             (shell-command-to-string "xsel --clipboard --output 2>/dev/null"))
-            ((and (eq system-type 'gnu/linux) (getenv "DISPLAY"))
-             (gui-get-selection 'CLIPBOARD))
-            (t
-             (gui-get-selection 'CLIPBOARD)))))
-      (when (and clip (not (string-empty-p clip)))
-        ;; Windows / PowerShell often appends a trailing CRLF.
-        (string-trim-right clip "[\r\n]+"))))))
+  "Return the system clipboard as a string (LF line endings), or nil.
+Wait briefly for our own pending copies before reading, then read whatever the
+clipboard holds.  Trailing newlines are kept, so a copied block of lines stays
+a block of lines."
+  (+clipboard--await-copy)
+  (when (file-executable-p +clipboard-program)
+    (with-temp-buffer
+      (let* ((coding-system-for-read 'utf-8-unix)
+             (status (call-process +clipboard-program nil (list t nil) nil "paste")))
+        (when (and (eq status 0) (> (buffer-size) 0))
+          (buffer-string))))))
 
 (defun +clipboard/paste ()
-  "Insert text from the host system clipboard at point."
+  "Insert the system clipboard at point."
   (interactive)
   (if-let ((clip (+clipboard/get)))
-      (progn (kill-new clip) (insert clip))
-    (message "System clipboard is empty")))
+      (insert clip)
+    (message "System clipboard is empty or unreachable from this host")))
 
-(defun +clipboard/paste-available-p ()
-  "Non-nil when `+clipboard/get' can read from a host clipboard backend."
-  (cond (+is-wsl (+clipboard/wsl-executable "powershell.exe"))
-        ((eq system-type 'darwin) (executable-find "pbpaste"))
-        ((eq system-type 'gnu/linux)
-         (or (executable-find "wl-paste")
-             (executable-find "xclip")
-             (executable-find "xsel")
-             (getenv "DISPLAY")))
-        (t nil)))
+(defun +clipboard--visible-text (beg end)
+  "Text between BEG and END without invisible parts (e.g. folded Magit sections)."
+  (let ((pos beg) (parts nil))
+    (while (< pos end)
+      (let ((next (next-single-char-property-change pos 'invisible nil end)))
+        (unless (invisible-p pos)
+          (push (buffer-substring-no-properties pos next) parts))
+        (setq pos next)))
+    (apply #'concat (nreverse parts))))
 
-;; Terminal Emacs: C-y (yank) and friends read the host clipboard.
-(when (+clipboard/paste-available-p)
-  (setq interprogram-paste-function '+clipboard/get))
-
-(defun +copy-to-system-clipboard (beg end)
-  "Copy visible region text from BEG to END to the system clipboard.
-Filters invisible text (e.g. collapsed magit sections).
-
-Writes through every channel that is available:
-  - Emacs kill ring                         (always)
-  - Windows clipboard via clip.exe          (WSL)
-  - macOS system clipboard via `pbcopy'     (darwin)
-  - Linux system clipboard via `wl-copy' or
-    `xclip' / `xsel'                         (native gnu/linux)
-  - tmux paste buffer                       (when running inside tmux)
-
-This is more reliable than relying on Emacs's `select-enable-clipboard'
-in terminal Emacs, which goes through OSC 52 and only works if the
-host terminal opts into it."
+(defun +clipboard/copy-region (beg end)
+  "Copy the visible text from BEG to END to the kill ring and system clipboard.
+For non-Evil use; in Evil visual state C-y runs `+copy-to-system-clipboard'."
   (interactive "r")
-  (let ((text (buffer-substring-no-properties beg end)))
-    ;; In buffers with invisible text, extract only visible portion
-    (when (next-single-property-change beg 'invisible nil end)
-      (setq text
-            (let ((result "")
-                  (pos beg))
-              (while (< pos end)
-                (let* ((next-change (or (next-single-property-change
-                                        pos 'invisible nil end)
-                                       end))
-                       (inv (invisible-p (get-text-property pos 'invisible))))
-                  (unless inv
-                    (setq result (concat result
-                                        (buffer-substring-no-properties
-                                         pos next-change))))
-                  (setq pos next-change)))
-              result)))
-    ;; Emacs kill ring + host clipboard
+  (let ((text (+clipboard--visible-text beg end)))
     (kill-new text)
     (+clipboard/set text)
-    ;; tmux paste buffer for cross-pane sharing (C-a P to paste elsewhere)
-    (when (and (getenv "TMUX") (executable-find "tmux"))
-      (+clipboard/pipe-to text "tmux" "load-buffer" "-"))
-    (message "Copied %d chars" (length text))))
+    (deactivate-mark)
+    (message "Copied %d chars to system clipboard" (length text))))
 
 ;;; init-core.el ends here

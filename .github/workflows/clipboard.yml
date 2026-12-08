@@ -1,0 +1,54 @@
+# Clipboard tests (C-y / C-v across Emacs, tmux and scripts/clip) on every pull
+# request that touches them. Hermetic: the system clipboard is a fake backend
+# and tmux runs as an isolated server, so no display or real clipboard is needed.
+# Linux and macOS, because scripts/clip runs on both (macOS ships bash 3.2).
+name: clipboard
+
+on:
+  pull_request:
+    paths:
+      - "core/init-core.el"
+      - "core/init-evil.el"
+      - "scripts/clip"
+      - "tmux/tmux.conf"
+      - "test/clipboard-test.el"
+      - "test/clip-test.sh"
+      - "straight/versions/default.el"
+      - ".github/workflows/clipboard.yml"
+  push:
+    branches: [main]
+
+concurrency:
+  group: clipboard-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  clipboard:
+    name: clipboard (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-15]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Emacs and tmux
+        run: |
+          if [ "$RUNNER_OS" = macOS ]; then brew install emacs tmux
+          else sudo apt-get update -q && sudo apt-get install -yq emacs-nox tmux
+          fi
+      - name: Fetch Evil at the commits straight pins
+        run: |
+          build=$RUNNER_TEMP/straight-build
+          for pkg in evil goto-chg; do
+            rev=$(sed -n "s/.*(\"$pkg\" \. \"\([0-9a-f]*\)\").*/\1/p" straight/versions/default.el)
+            test -n "$rev"
+            git init -q "$build/$pkg"
+            git -C "$build/$pkg" fetch -q --depth 1 "https://github.com/emacs-evil/$pkg" "$rev"
+            git -C "$build/$pkg" checkout -q FETCH_HEAD
+          done
+          echo "EMACS_STRAIGHT_BUILD=$build" >> "$GITHUB_ENV"
+      - run: bash -n scripts/clip
+      - run: emacs -Q --batch -l test/clipboard-test.el -f ert-run-tests-batch-and-exit
+      - run: bash test/clip-test.sh

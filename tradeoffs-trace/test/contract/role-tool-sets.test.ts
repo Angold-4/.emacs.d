@@ -9,7 +9,6 @@ import assert from "node:assert/strict";
 import { execFileSync, spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { mkdtempSync, rmSync } from "node:fs";
 import { createServer, type Server, type Socket } from "node:net";
-import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
 
@@ -113,7 +112,8 @@ after(() => {
   for (const child of [...liveProcesses]) killGroup(child);
 });
 
-const tmpRoot = mkdtempSync(join(tmpdir(), "tt-role-tool-sets-"));
+// macOS TMPDIR can be too long for a Unix socket once the role name is added.
+const tmpRoot = mkdtempSync("/tmp/tt-role-tools-");
 after(() => {
   try {
     rmSync(tmpRoot, { recursive: true, force: true });
