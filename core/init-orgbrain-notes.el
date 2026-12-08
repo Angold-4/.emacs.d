@@ -61,53 +61,98 @@ reloads Pi, so this holds for both."
   (and (derived-mode-p 'pilish-chat-mode 'pilish-input-mode)
        (+orgbrain--agent-directory-p (pilish--session-directory))))
 
-(defun +orgbrain--after (chat seconds test action)
-  "Run ACTION once TEST is true in CHAT, polling for at most SECONDS."
+;;;; One request at a time, each a fresh session with its own deadline
+
+(defun +orgbrain--after (chat seconds test action &optional expired)
+  "Run ACTION once TEST is true in CHAT, polling for at most SECONDS; else run EXPIRED."
   (let ((deadline (+ (float-time) seconds)) timer)
     (setq timer (run-with-timer
                  0.1 0.1
                  (lambda ()
                    (cond ((not (buffer-live-p chat)) (cancel-timer timer))
                          ((with-current-buffer chat (funcall test)) (cancel-timer timer) (funcall action))
-                         ((> (float-time) deadline) (cancel-timer timer))))))))
+                         ((> (float-time) deadline) (cancel-timer timer) (when expired (funcall expired)))))))))
 
 (defvar +orgbrain--deadline nil
   "The timer bounding the one OrgBrain request in flight, or nil.
-A new request or an interrupt cancels it, so it never stops a later request.")
+A new request or a stop replaces or cancels it; a timer acts only while it is
+this one, so it never stops a later request.")
+
+(defvar +orgbrain--queued nil
+  "(TEXT . TIME): a request sent while another ran, held until that one ends.")
+
+(defconst +orgbrain-stop-window 2.0
+  "Seconds after queueing in which RET again stops the running request.")
 
 (defun +orgbrain--cancel-deadline ()
   (when (timerp +orgbrain--deadline) (cancel-timer +orgbrain--deadline))
   (setq +orgbrain--deadline nil))
 
+(defun +orgbrain--fresh (chat input send args)
+  "Start a fresh session in CHAT, SEND the INPUT buffer, and bound the request."
+  (+orgbrain--cancel-deadline)
+  (with-current-buffer input (pilish-new-session))
+  (+orgbrain--after
+   chat 10 (lambda () (not (pilish--session-transition-active-p)))
+   (lambda ()
+     (with-current-buffer input (apply send args))
+     (let (timer)
+       (setq timer
+             (run-with-timer
+              +orgbrain-request-seconds nil
+              (lambda ()
+                (when (eq timer +orgbrain--deadline)
+                  (setq +orgbrain--deadline nil)
+                  (when (and (buffer-live-p chat) (pilish--session-busy-p chat))
+                    (with-current-buffer chat (pilish-abort))
+                    (message "OrgBrain: no answer within %s s; stopped" +orgbrain-request-seconds))))))
+       (setq +orgbrain--deadline timer)))))
+
+(defun +orgbrain--run-queued (chat input send args)
+  "Run the held request, if any, as a fresh request of its own."
+  (when (and +orgbrain--queued (buffer-live-p input))
+    (let ((text (car +orgbrain--queued)))
+      (setq +orgbrain--queued nil)
+      (with-current-buffer input
+        (goto-char (point-min))
+        (insert text)
+        (+orgbrain--fresh chat input send args)))))
+
+(defun +orgbrain--give-back (input)
+  "Put the held request back in INPUT rather than lose it."
+  (when (and +orgbrain--queued (buffer-live-p input))
+    (with-current-buffer input
+      (goto-char (point-min))
+      (insert (car +orgbrain--queued)))
+    (setq +orgbrain--queued nil)
+    (message "OrgBrain: the running request did not end; your text is back in the input")))
+
 (defun +orgbrain--send-fresh (send &rest args)
-  "In the OrgBrain session: start a fresh session, then SEND, then bound the request.
-Elsewhere, or while a request runs (a second RET interrupts it), just SEND."
+  "In the OrgBrain session every request is a fresh session with its own deadline.
+While one runs, RET holds the next (it runs, fresh and bounded, when this one
+ends), and RET again within `+orgbrain-stop-window' stops the running one.
+Elsewhere, just SEND."
   (let ((chat (and (+orgbrain--session-p) (pilish--get-chat-buffer)))
         (input (current-buffer)))
     (cond
      ((null chat) (apply send args))
-     ((pilish--session-busy-p chat)
-      (+orgbrain--cancel-deadline)      ; the interrupt ends the request it bounded
-      (apply send args))
-     (t
+     ((not (pilish--session-busy-p chat))
+      (+orgbrain--fresh chat input send args))
+     ((and +orgbrain--queued (<= (- (float-time) (cdr +orgbrain--queued)) +orgbrain-stop-window))
+      ;; RET again: stop the running request (its deadline with it); the held one runs next
       (+orgbrain--cancel-deadline)
-      (pilish-new-session)
-      (+orgbrain--after
-       chat 10 (lambda () (not (pilish--session-transition-active-p)))
-       (lambda ()
-         (with-current-buffer input (apply send args))
-         (let (timer)
-           (setq timer
-                 (run-with-timer
-                  +orgbrain-request-seconds nil
-                  (lambda ()
-                    ;; only this request's own timer acts: a later one has replaced it
-                    (when (eq timer +orgbrain--deadline)
-                      (setq +orgbrain--deadline nil)
-                      (when (and (buffer-live-p chat) (pilish--session-busy-p chat))
-                        (with-current-buffer chat (pilish-abort))
-                        (message "OrgBrain: no answer within %d s; stopped" +orgbrain-request-seconds))))))
-           (setq +orgbrain--deadline timer))))))))
+      (with-current-buffer chat (pilish-abort))
+      (message "OrgBrain: stopping; your request runs next"))
+     (t
+      (let ((text (buffer-string)))
+        (unless (or (string-empty-p (string-trim text)) +orgbrain--queued)
+          (setq +orgbrain--queued (cons text (float-time)))
+          (erase-buffer)
+          (message "OrgBrain: queued; it runs as a fresh request when this one ends (RET again to stop this one)")
+          (+orgbrain--after
+           chat (+ +orgbrain-request-seconds 30) (lambda () (not (pilish--session-busy-p chat)))
+           (lambda () (+orgbrain--run-queued chat input send args))
+           (lambda () (+orgbrain--give-back input)))))))))
 
 (with-eval-after-load 'init-pilish
   (advice-add '+pilish/send-or-interrupt :around #'+orgbrain--send-fresh))
