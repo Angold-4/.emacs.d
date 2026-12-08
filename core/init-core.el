@@ -268,29 +268,55 @@ uses `tmux load-buffer -w', which forwards OSC 52 to the outer terminal)."
              (base64-encode-string (encode-coding-string text 'utf-8) t)))
     t))
 
+(defvar +clipboard--copy-process nil
+  "The running clipboard copy, including a copy whose sentinel has yet to run.")
+
+(defvar +clipboard--next-copy nil
+  "Latest clipboard text requested while a copy is running.")
+
+(defun +clipboard--start-copy (text)
+  (if (not (file-executable-p +clipboard-program))
+      (+clipboard--osc52 text)
+    (let* ((process-connection-type nil)
+           (coding-system-for-write 'utf-8-unix)
+           (proc (start-process "clip-copy" nil +clipboard-program "copy")))
+      (setq +clipboard--copy-process proc)
+      (set-process-query-on-exit-flag proc nil)
+      (set-process-sentinel
+       proc
+       (lambda (p _event)
+         (when (and (eq p +clipboard--copy-process)
+                    (memq (process-status p) '(exit signal)))
+           (let ((next +clipboard--next-copy))
+             (setq +clipboard--copy-process nil
+                   +clipboard--next-copy nil)
+             (cond (next (+clipboard--start-copy next))
+                   ((and (eq (process-status p) 'exit)
+                         (= (process-exit-status p) 2))
+                    (+clipboard--osc52 text)))))))
+      (process-send-string proc text)
+      (process-send-eof proc))))
+
 (defun +clipboard/set (text)
-  "Put TEXT on the system clipboard (asynchronously).
+  "Put TEXT on the system clipboard asynchronously, newest copy last.
 Falls back to OSC 52 when the clip helper reports no backend."
   (when (and text (not (string-empty-p text)))
-    (if (not (file-executable-p +clipboard-program))
-        (+clipboard--osc52 text)
-      (let* ((process-connection-type nil)
-             (coding-system-for-write 'utf-8-unix)
-             (proc (start-process "clip-copy" nil +clipboard-program "copy")))
-        (set-process-query-on-exit-flag proc nil)
-        (set-process-sentinel
-         proc
-         (lambda (p _event)
-           (when (and (eq (process-status p) 'exit)
-                      (= (process-exit-status p) 2))
-             (+clipboard--osc52 text))))
-        (process-send-string proc text)
-        (process-send-eof proc)))))
+    (if +clipboard--copy-process
+        (setq +clipboard--next-copy text)
+      (+clipboard--start-copy text))))
+
+(defun +clipboard--await-copy ()
+  "Return non-nil when pending clipboard copies have finished within three seconds."
+  (with-timeout (3 nil)
+    (while +clipboard--copy-process
+      (accept-process-output nil 0.05))
+    t))
 
 (defun +clipboard/get ()
   "Return the system clipboard as a string (LF line endings), or nil.
-Trailing newlines are kept, so a copied block of lines stays a block of lines."
-  (when (file-executable-p +clipboard-program)
+Wait briefly for our own pending copies before reading.  Trailing newlines are
+kept, so a copied block of lines stays a block of lines."
+  (when (and (+clipboard--await-copy) (file-executable-p +clipboard-program))
     (with-temp-buffer
       (let* ((coding-system-for-read 'utf-8-unix)
              (status (call-process +clipboard-program nil (list t nil) nil "paste")))

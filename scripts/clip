@@ -4,6 +4,7 @@
 #   clip copy    < text     put stdin on the system clipboard
 #   clip paste   > text     print the system clipboard
 #   clip backend            print which backend this host uses
+#   clip paste-tmux SOCKET PANE  paste into a tmux pane with bracketed paste
 #
 # "System clipboard" means the clipboard of the machine you are sitting at:
 #
@@ -28,7 +29,7 @@
 #
 # Exit status: 0 done, 2 no backend could take/give the text.
 
-set -u
+set -uo pipefail
 
 PS_EXE=/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe
 
@@ -103,15 +104,31 @@ do_paste() {
     xclip)   xclip -selection clipboard -o ;;
     xsel)    xsel --clipboard --output ;;
     remote)
-      if in_tmux; then tmux save-buffer - 2>/dev/null || return 2
+      if [ -n "${1:-}" ]; then tmux -S "$1" save-buffer - 2>/dev/null || return 2
+      elif in_tmux; then tmux save-buffer - 2>/dev/null || return 2
       else return 2
       fi ;;
   esac
 }
 
+paste_tmux() (
+  local socket=$1 pane=$2 tmp buffer
+  tmp=$(mktemp) || return 2
+  buffer="clip-paste-${tmp##*/}"
+  trap 'rm -f "$tmp"' EXIT
+  do_paste "$socket" > "$tmp" || return 2
+  [ -s "$tmp" ] || return 0
+  tmux -S "$socket" load-buffer -b "$buffer" "$tmp" || return 2
+  if ! tmux -S "$socket" paste-buffer -p -d -b "$buffer" -t "$pane"; then
+    tmux -S "$socket" delete-buffer -b "$buffer" 2>/dev/null
+    return 2
+  fi
+)
+
 case "${1:-}" in
   copy)    do_copy ;;
   paste)   do_paste ;;
   backend) backend ;;
-  *) echo "usage: clip copy|paste|backend" >&2; exit 64 ;;
+  paste-tmux) [ "$#" -eq 3 ] && paste_tmux "$2" "$3" ;;
+  *) echo "usage: clip copy|paste|backend|paste-tmux SOCKET PANE" >&2; exit 64 ;;
 esac

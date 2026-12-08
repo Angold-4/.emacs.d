@@ -61,7 +61,9 @@
       (insert "#!/bin/sh\n"
               "[ -n \"$FAKE_CLIP_NONE\" ] && exit 2\n"
               "case \"$1\" in\n"
-              "  copy) cat > \"$FAKE_CLIP_STORE\" ;;\n"
+              "  copy)\n"
+              "    if [ -n \"$FAKE_CLIP_DELAY\" ]; then sleep \"$FAKE_CLIP_DELAY\"; fi\n"
+              "    cat > \"$FAKE_CLIP_STORE\" ;;\n"
               "  paste) cat \"$FAKE_CLIP_STORE\" ;;\n"
               "esac\n"))
     (set-file-modes f #o755)
@@ -207,6 +209,18 @@
   (should-not interprogram-paste-function)
   (should-not interprogram-cut-function)
   (should-not select-enable-clipboard))
+
+(ert-deftest clipboard-paste-waits-for-a-pending-copy ()
+  (clipboard-test--set-system "previous")
+  (let ((process-environment (cons "FAKE_CLIP_DELAY=0.2" process-environment)))
+    (+clipboard/set "fresh\n"))
+  (should (equal (+clipboard/get) "fresh\n")))
+
+(ert-deftest clipboard-an-older-copy-cannot-overwrite-a-newer-one ()
+  (let ((process-environment (cons "FAKE_CLIP_DELAY=0.2" process-environment)))
+    (+clipboard/set "older"))
+  (+clipboard/set "newer")
+  (should (equal (clipboard-test--system) "newer")))
 
 ;;;; No backend
 
