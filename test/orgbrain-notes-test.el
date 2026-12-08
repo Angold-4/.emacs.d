@@ -168,6 +168,22 @@
     (orgbrain-test--wait 0.4)
     (should (equal (orgbrain-test--sent) '("  note for books/x: A  \n")))))
 
+(defvar pilish--input-buffer)
+
+(ert-deftest orgbrain-a-refused-prompt-never-joins-a-newer-draft ()
+  "Review 6: Pilish's prompt-failure recovery put the failed note before the newer draft,
+so the next RET sent both."
+  (orgbrain-test--with-pilish
+    (let ((pilish--input-buffer input))
+      (with-current-buffer input (insert "a newer draft"))
+      (+orgbrain--restore-input (lambda (&rest _) (error "Pilish's restore must not run")) "note for books/x: A")
+      (should (equal (with-current-buffer input (buffer-string)) "a newer draft"))
+      (should (equal (with-current-buffer "*OrgBrain unsent*" (buffer-string)) "note for books/x: A"))
+      (cl-letf (((symbol-function 'pilish--session-directory) (lambda () "/tmp/some-project/")))
+        (let (restored)
+          (+orgbrain--restore-input (lambda (text &rest _) (setq restored text)) "elsewhere")
+          (should (equal restored "elsewhere")))))))
+
 (ert-deftest orgbrain-failed-text-never-joins-a-newer-draft ()
   (orgbrain-test--with-pilish
     (with-current-buffer input (insert "a newer draft"))

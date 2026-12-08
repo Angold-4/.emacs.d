@@ -169,8 +169,19 @@ everything outside the OrgBrain session, go through SEND as usual."
              (setq +orgbrain--queued nil)
              (+orgbrain--give-back input text)))))))))
 
+(defun +orgbrain--restore-input (restore text &optional prompt-image)
+  "In the OrgBrain session, a prompt Pi refused goes back as `+orgbrain--give-back' puts it:
+to an empty input, else to *OrgBrain unsent*, never joined to a newer draft.
+Elsewhere, and with an image, RESTORE as Pilish does."
+  (if (and (not prompt-image) (boundp 'pilish--input-buffer) (buffer-live-p pilish--input-buffer)
+           (+orgbrain--agent-directory-p (pilish--session-directory)))
+      (+orgbrain--give-back pilish--input-buffer text)
+    (funcall restore text prompt-image)))
+
 (with-eval-after-load 'init-pilish
   (advice-add '+pilish/send-or-interrupt :around #'+orgbrain--send-fresh))
+(with-eval-after-load 'pilish-ui
+  (advice-add 'pilish--restore-input-text :around #'+orgbrain--restore-input))
 
 (defun +orgbrain/open ()
   "Open the OrgBrain session: Pilish's UI, Qwen and the notes tools on Vienna."
