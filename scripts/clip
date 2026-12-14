@@ -32,8 +32,10 @@
 #                       destination 127.0.0.1:2491, Remote
 #              OpenSSH  RemoteForward 2492 127.0.0.1:2491
 #            (one more hop: RemoteForward 2492 127.0.0.1:2492)
-#   there    `clip` tries port 2492 (::1, then 127.0.0.1) first; its own
-#            clipboard is the fallback when nothing answers.
+#   there    over SSH, `clip` tries port 2492 (::1, then 127.0.0.1) first;
+#            its own clipboard is the fallback when nothing answers.  At the
+#            host's own keyboard (no SSH) it uses its own clipboard even while
+#            another SSH session holds a forward open.
 #
 # Requests carry a token (~/.config/clip/token, made by `clip serve`), since
 # any user on the remote host can reach its loopback port.  Install it once
@@ -82,10 +84,26 @@ osc52_to_tty() {
   { printf '\033]52;c;%s\a' "$b64" > /dev/tty; } 2>/dev/null || return 2
 }
 
+# Whether you sit somewhere else and reach this host over SSH (ssh, PuTTY,
+# Tailscale SSH).  Only then is the forward the clipboard of the machine you sit
+# at; at this host's own keyboard a forward left open by another SSH session
+# must not take the copy (the Windows clipboard on WSL is the one you use).
+# Inside tmux the session's SSH_CONNECTION decides: tmux's update-environment
+# sets it from the client that attached last, so attaching at the keyboard
+# after an SSH attach (or the reverse) moves the clipboard with you.  Outside
+# tmux the process's own environment decides.
+over_ssh() {
+  local env
+  if in_tmux && env=$(tmux show-environment SSH_CONNECTION 2>/dev/null); then
+    case "$env" in SSH_CONNECTION=?*) return 0 ;; *) return 1 ;; esac
+  fi
+  [ -n "${SSH_CONNECTION:-}${SSH_TTY:-}" ]
+}
+
 # The clipboard of the machine you sit at, through an SSH port forward.
 # CLIP_NO_FORWARD is set by `clip serve` for its own calls.
 forward_ready() {
-  [ -z "${CLIP_NO_FORWARD:-}" ] && [ -s "$TOKEN_FILE" ]
+  [ -z "${CLIP_NO_FORWARD:-}" ] && [ -s "$TOKEN_FILE" ] && over_ssh
 }
 
 # Client side of `clip serve`.  Perl rather than bash's /dev/tcp, for a connect
@@ -299,7 +317,8 @@ case "${1:-}" in
   copy)    do_copy ;;
   paste)   do_paste ;;
   backend)
-    # "forward" when an SSH forward to `clip serve` answers with our token.
+    # "forward" when we are over SSH and a forward to `clip serve` answers
+    # with our token.
     if forward_ping; then echo forward; else backend; fi ;;
   serve)   serve "${2:-}" ;;
   token)
