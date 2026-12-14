@@ -102,7 +102,9 @@ done
 # (here the forward port is the server's port itself; ssh would sit between).
 mkdir -p "$HOME/.config/clip"
 HOME=$here "$clip" token > "$HOME/.config/clip/token"
-remote() { CLIP_BACKEND=remote CLIP_FORWARD_PORT=$port "$clip" "$@"; }
+# Over SSH (outside tmux): the forward is the clipboard of the machine you sit at.
+ssh_conn="203.0.113.7 50000 198.51.100.1 22"
+remote() { TMUX= SSH_CONNECTION=$ssh_conn CLIP_BACKEND=remote CLIP_FORWARD_PORT=$port "$clip" "$@"; }
 
 text=$(printf 'na\303\257ve \342\200\224 \344\270\255\346\226\207\nline2\n\nx'; echo .)
 text=${text%.}
@@ -116,7 +118,7 @@ if [ "$out" = "$(printf 'from-here\n\n.')" ]; then ok "remote paste reads the se
 else fail "remote paste reads the served clipboard, trailing newlines kept" "got=$out"; fi
 
 reset
-CLIP_BACKEND=remote CLIP_FORWARD_PORT=$port "$clip" paste-tmux "$sock" "$pane"; rc=$?
+TMUX= SSH_CONNECTION=$ssh_conn CLIP_BACKEND=remote CLIP_FORWARD_PORT=$port "$clip" paste-tmux "$sock" "$pane"; rc=$?
 sleep 0.2
 if [ "$rc" -eq 0 ] && screen | grep -q from-here; then ok "tmux C-v on the remote host pastes the served clipboard"
 else fail "tmux C-v on the remote host pastes the served clipboard" "rc=$rc screen=$(screen)"; fi
@@ -136,6 +138,23 @@ grep -q "bad token" "$here/serve.log" && ok "the refusal is logged" || fail "the
 out=$(remote backend)
 [ "$out" = remote ] && ok "clip backend with a wrong token reports the local backend" || fail "clip backend with a wrong token reports the local backend" "$out"
 cp "$tmpdir/token.good" "$HOME/.config/clip/token"
+
+# At the host's own keyboard (no SSH), a forward another session left open is
+# not the clipboard you use: copy stays on the host's own clipboard.
+printf 'before\n' > "$here/store"
+printf 'at-keyboard' | TMUX= SSH_CONNECTION= SSH_TTY= CLIP_BACKEND=remote CLIP_FORWARD_PORT=$port "$clip" copy 2>/dev/null
+out=$(TMUX= SSH_CONNECTION= SSH_TTY= CLIP_BACKEND=remote CLIP_FORWARD_PORT=$port "$clip" backend)
+if [ "$(cat "$here/store")" = before ] && [ "$out" = remote ]; then ok "without SSH, a live forward is ignored"
+else fail "without SSH, a live forward is ignored" "store=$(cat "$here/store") backend=$out"; fi
+
+# Inside tmux the session's SSH_CONNECTION (the client that attached last) decides,
+# whatever the calling process inherited.
+tmux -S "$sock" set-environment SSH_CONNECTION "$ssh_conn"
+out=$(TMUX=$sock,0,0 SSH_CONNECTION= SSH_TTY= CLIP_BACKEND=remote CLIP_FORWARD_PORT=$port "$clip" backend)
+[ "$out" = forward ] && ok "tmux attached over SSH uses the forward" || fail "tmux attached over SSH uses the forward" "$out"
+tmux -S "$sock" set-environment -r SSH_CONNECTION
+out=$(TMUX=$sock,0,0 SSH_CONNECTION=$ssh_conn CLIP_BACKEND=remote CLIP_FORWARD_PORT=$port "$clip" backend)
+[ "$out" = remote ] && ok "tmux attached at the keyboard ignores the forward" || fail "tmux attached at the keyboard ignores the forward" "$out"
 
 # No forward: the remote host uses its own clipboard (here, the tmux buffer).
 printf 'tmux-only' | TMUX=$sock,0,0 CLIP_BACKEND=remote CLIP_FORWARD_PORT=1 "$clip" copy; rc=$?
